@@ -1,0 +1,187 @@
+import os
+import time
+from collections.abc import Iterable, Mapping
+from pathlib import Path
+from typing import Final, SupportsIndex
+
+from coresignal._core import (
+    DownloadFile,
+    RequestOptions,
+    SendRequest,
+    SupportsWriteBytes,
+    file_name_segment,
+    positive_whole_number,
+    request_id_segment,
+)
+from coresignal._paging import MAPPING_IDS, SINGLE_STRING_IDS
+from coresignal._response import ApiResponse
+from coresignal.types.data_requests import DataRequestFiles
+
+BASE_PATH: Final = "/cdapi/v2/data_requests"
+DEFAULT_POLL_INTERVAL: Final = 10.0
+DEFAULT_MAX_WAIT: Final = 1800.0
+INVALID_POLL_INTERVAL: Final = "poll_interval must be greater than 0 seconds."
+INVALID_MAX_WAIT: Final = "max_wait must be greater than 0 seconds."
+FILES_NOT_READY: Final = "The files of data request {request_id} were not ready after {max_wait:g} seconds."
+INVALID_DESTINATION: Final = "destination must be a path, or a binary file open for writing."
+DESTINATION_IS_FOLDER: Final = "destination is a folder; pass the path of the file to save in it."
+INVALID_BULK_ID: Final = "Every ID must be a positive whole number, or a string of its digits; {value!r} is not."
+
+
+class DataRequests:
+    """Bulk Collect requests: check whether their files are ready, wait for them and download them.
+
+    Reach it as ``client.data_requests``. Start a request with ``bulk_collect_ids`` or ``bulk_collect_es_dsl`` on a
+    dataset, such as ``client.company_multi_source``, and pass the ``request_id`` it returns to these functions.
+    Every function also takes ``timeout`` and ``max_retries`` to override the client's settings for its requests.
+
+    Example:
+        >>> started = client.company_multi_source.bulk_collect_ids([12345, 12346])
+        >>> request_id = started.data["request_id"]
+        >>> for file_name in client.data_requests.wait_for_files(request_id):
+        ...     client.data_requests.download(request_id, file_name, file_name.rsplit("/", 1)[-1])
+    """
+
+    def __init__(self, send: SendRequest, download: DownloadFile) -> None:
+        """Create the endpoint group. The client does this; you do not need to.
+
+        Args:
+            send: The client's request method.
+            download: The client's method that saves a response body to a file.
+        """
+        self._send = send
+        self._download = download
+
+    def files(
+        self,
+        request_id: str,
+        *,
+        timeout: float | None = None,
+        max_retries: int | None = None,
+    ) -> ApiResponse[DataRequestFiles]:
+        """Check whether a Bulk Collect request's data is ready, and get the names of its files when it is.
+
+        Args:
+            request_id: The ``request_id`` a bulk collect function returned.
+            timeout: Seconds to wait at each step of this request, instead of the client's timeout.
+            max_retries: Retries for this request, instead of the client's setting.
+
+        Returns:
+            The names of the files under ``data_request_files``, with status 200, once the data is ready. While the
+            data is being prepared, the status is 202 and there is no ``data_request_files``.
+
+        Raises:
+            ValueError: When ``request_id`` is not a request ID.
+            PaymentRequiredError: When the account does not have enough credits for the request.
+            NotFoundError: When the request matched no records.
+            RequestValidationError: When the request matched more than 10,000 records.
+        """
+        return self._send(
+            "GET",
+            f"{BASE_PATH}/{request_id_segment(request_id)}/files",
+            options=RequestOptions(timeout=timeout, max_retries=max_retries),
+        )
+
+    def wait_for_files(
+        self,
+        request_id: str,
+        *,
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
+        max_wait: float = DEFAULT_MAX_WAIT,
+        timeout: float | None = None,
+        max_retries: int | None = None,
+    ) -> list[str]:
+        """Wait until a Bulk Collect request's data is ready, and get the names of its files.
+
+        Calls ``files`` every ``poll_interval`` seconds until the API lists the files. An error from ``files``, such
+        as a ``PaymentRequiredError``, is raised at once.
+
+        Args:
+            request_id: The ``request_id`` a bulk collect function returned.
+            poll_interval: Seconds between two checks. Defaults to 10.
+            max_wait: Seconds to wait in total before giving up. Defaults to 1800, half an hour.
+            timeout: Seconds to wait at each step of each request, instead of the client's timeout.
+            max_retries: Retries for each request, instead of the client's setting.
+
+        Returns:
+            The names of the files, to pass to ``download``.
+
+        Raises:
+            ValueError: When ``request_id`` is not a request ID, or ``poll_interval`` or ``max_wait`` is not
+                greater than 0.
+            TimeoutError: When the files are not ready after ``max_wait`` seconds. The request keeps running, so
+                calling ``wait_for_files`` again waits for the same request.
+        """
+        if poll_interval <= 0:
+            raise ValueError(INVALID_POLL_INTERVAL)
+        if max_wait <= 0:
+            raise ValueError(INVALID_MAX_WAIT)
+        deadline = time.monotonic() + max_wait
+        while True:
+            data = self.files(request_id, timeout=timeout, max_retries=max_retries).data
+            names = data.get("data_request_files") if isinstance(data, dict) else None
+            if names:
+                return list(names)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(FILES_NOT_READY.format(request_id=request_id, max_wait=max_wait))
+            time.sleep(min(poll_interval, remaining))
+
+    def download(
+        self,
+        request_id: str,
+        file_name: str,
+        destination: str | os.PathLike[str] | SupportsWriteBytes,
+        *,
+        timeout: float | None = None,
+        max_retries: int | None = None,
+    ) -> None:
+        """Save one file of a Bulk Collect request, to a path or into an open binary file.
+
+        The file is saved as the API sends it: gzip-compressed JSON. Given a path, the file is written to a
+        ``.part`` file of its own next to it first and renamed once all of it has arrived, so a failed download leaves
+        no partial file behind, a file already at the path is replaced, and two downloads to the same path do not
+        mix. Given an open file, such as one from
+        ``open(path, "wb")`` or an ``io.BytesIO``, the content is written into it as it arrives and the file stays
+        open; a failed download leaves in it what had arrived. Each file can be downloaded as often as needed
+        within 30 days of the request.
+
+        Args:
+            request_id: The ``request_id`` a bulk collect function returned.
+            file_name: A name from ``data_request_files``, as ``files`` or ``wait_for_files`` returns it.
+            destination: A path, whose folder must exist, or a binary file open for writing.
+            timeout: Seconds to wait at each step of this request, instead of the client's timeout.
+            max_retries: Retries for this request, instead of the client's setting.
+
+        Raises:
+            ValueError: When ``request_id`` is not a request ID, ``file_name`` is not a file name, or
+                ``destination`` is a folder.
+            TypeError: When ``destination`` is neither a path nor an object with a ``write`` method.
+            NotFoundError: When the request has no such file, or more than 30 days have passed since the request.
+            TransportError: When the connection fails before the whole file has arrived.
+        """
+        path = f"{BASE_PATH}/{request_id_segment(request_id)}/files/{file_name_segment(file_name)}"
+        target: Path | SupportsWriteBytes
+        if isinstance(destination, str | os.PathLike):
+            target = Path(destination)
+            if target.is_dir():
+                raise ValueError(DESTINATION_IS_FOLDER)
+        elif callable(getattr(destination, "write", None)):
+            target = destination
+        else:
+            raise TypeError(INVALID_DESTINATION)
+        self._download(path, target, options=RequestOptions(timeout=timeout, max_retries=max_retries))
+
+
+def bulk_ids(ids: Iterable[SupportsIndex | str]) -> list[int]:
+    if isinstance(ids, str | bytes):
+        raise TypeError(SINGLE_STRING_IDS)
+    if isinstance(ids, Mapping):
+        raise TypeError(MAPPING_IDS)
+    numbers: list[int] = []
+    for value in ids:
+        number = positive_whole_number(value)
+        if number is None:
+            raise ValueError(INVALID_BULK_ID.format(value=value))
+        numbers.append(number)
+    return numbers

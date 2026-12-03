@@ -1,0 +1,172 @@
+[project]
+name = "coresignal"
+version = "0.1.0rc1"
+description = "Python SDK for the Coresignal API"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Coresignal" }]
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["coresignal", "api", "sdk", "company data", "employee data", "job data"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+dependencies = ["httpx (>=0.27)"]
+
+[project.urls]
+Homepage = "https://coresignal.com"
+Documentation = "https://docs.coresignal.com"
+Repository = "https://github.com/Coresignal-com/coresignal-sdk-python"
+
+[tool.poetry]
+packages = [{ include = "coresignal", from = "src" }]
+
+[tool.poetry.group.dev.dependencies]
+ruff = "^0.17.0"
+mypy = "^2.0.0"
+pylint = "^4.0.0"
+pytest = "^9.0.0"
+pytest-cov = "^7.0.0"
+pytest-httpx = "^0.36.0"
+datamodel-code-generator = "^0.107.0"
+
+[build-system]
+requires = ["poetry-core>=2.2.0,<3.0.0"]  # 2.2 writes the licence as License-Expression (PEP 639)
+build-backend = "poetry.core.masonry.api"
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "tools", "conformance"]
+markers = ["smoke: calls a real API; runs only when the CORESIGNAL_SMOKE_* variables are set"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+warn_unused_configs = true
+disallow_untyped_calls = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+disallow_untyped_decorators = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_return_any = true
+warn_unused_ignores = true
+strict_equality = true
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+src = ["src", "tests", "tools", "conformance"]
+
+[tool.ruff.lint]
+select = [
+    "F",     # Pyflakes
+    "E",     # pycodestyle
+    "W",     # pycodestyle
+    "C90",   # mccabe
+    "I",     # isort
+    "N",     # pep8-naming
+    "UP",    # pyupgrade
+    "YTT",   # flake8-2020
+    "ANN",   # flake8-annotations
+    "ASYNC", # flake8-async
+    "S",     # flake8-bandit
+    "BLE",   # flake8-blind-except
+    "FBT",   # flake8-boolean-trap
+    "B",     # flake8-bugbear
+    "A",     # flake8-builtins
+    "COM",   # flake8-commas
+    "C4",    # flake8-comprehensions
+    "DTZ",   # flake8-datetimez
+    "T10",   # flake8-debugger
+    "EXE",   # flake8-executable
+    "FA",    # flake8-future-annotations
+    "ISC",   # flake8-implicit-str-concat
+    "ICN",   # flake8-import-conventions
+    "LOG",   # flake8-logging
+    "G",     # flake8-logging-format
+    "INP",   # flake8-no-pep420
+    "PIE",   # flake8-pie
+    "T20",   # flake8-print
+    "PYI",   # flake8-pyi
+    "PT",    # flake8-pytest-style
+    "Q",     # flake8-quotes
+    "RSE",   # flake8-raise
+    "RET",   # flake8-return
+    "SLF",   # flake8-self
+    "SLOT",  # flake8-slots
+    "SIM",   # flake8-simplify
+    "TID",   # flake8-tidy-imports
+    "TC",    # flake8-type-checking
+    "INT",   # flake8-gettext
+    "ARG",   # flake8-unused-arguments
+    "PTH",   # flake8-use-pathlib
+    "TD",    # flake8-todos
+    "FIX",   # flake8-fixme
+    "ERA",   # eradicate
+    "PGH",   # pygrep-hooks
+    "PL",    # Pylint
+    "TRY",   # tryceratops
+    "FLY",   # flynt
+    "PERF",  # Perflint
+    "FURB",  # refurb
+    "RUF",   # Ruff-specific rules
+]
+ignore = [
+    "TC001",  # typing-only-first-party-import
+    "TC002",  # typing-only-third-party-import
+    "TC003",  # typing-only-standard-library-import
+    "COM812", # missing-trailing-comma
+    "TD002",  # a TODO never names an owner
+    "TD003",  # a TODO never links an issue
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = [
+    "PT006",   # pytest-parametrize-names-wrong-type
+    "S101",    # assert
+    "PLR2004", # magic-value-comparison: expected values in assertions are the point of a test
+]
+"tools/test_*.py" = [
+    "S101",  # assert
+]
+"conformance/*" = [
+    "S101",  # assert
+]
+# Generated types: descriptions come from the public API specification as written, and keys such as _score need
+# the functional TypedDict form.
+"src/coresignal/types/*_multi_source.py" = [
+    "E501",  # line-too-long
+    "UP013", # convert-typed-dict-functional-to-class
+]
+
+[tool.ruff.lint.flake8-annotations]
+allow-star-arg-any = true
+
+[tool.pylint]
+[tool.pylint.'MASTER']
+py-version = "3.11"
+# CI lints `src tests tools conformance`; src is not a package
+recursive = true
+disable = [
+    "missing-docstring",
+    "fixme",
+    "duplicate-code",
+]
+load-plugins = ["pylint.extensions.typing"]
+
+[tool.pylint.'FORMAT']
+min-public-methods = 0
+max-line-length = 120
+max-args = 6
