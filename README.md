@@ -4,6 +4,8 @@
 [![Python versions](https://img.shields.io/pypi/pyversions/coresignal)](https://pypi.org/project/coresignal/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Coresignal-com/coresignal-sdk-python/blob/main/LICENSE)
 
+[![20% off Coresignal's B2B Data and Agentic Search APIs with promo code SDK20](https://cdn.prod.website-files.com/65cdf74a7bd27bfabec90175/6b111a5d554109b643a04de7_Python%20SDK_GitHub%20banner_F2%20midnight%20navy%20%282%29.png)](https://dashboard.coresignal.com/sign-up?utm_source=sdk_readme&utm_medium=referral&utm_campaign=sdk_launch_python&utm_content=promo_banner)
+
 The official Python SDK for the
 [Coresignal API](https://docs.coresignal.com/?utm_source=sdk_readme&utm_medium=referral&utm_campaign=sdk_launch_python&utm_content=docs).
 Access multi-source company, employee, and jobs data, plus Agentic Search, without writing the plumbing yourself.

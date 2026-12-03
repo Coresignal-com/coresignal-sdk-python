@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.1.0rc1 - 2026-12-03
+## 0.1.0 - 2026-12-03
 
 ### Added
 
@@ -13,6 +13,8 @@ All notable changes to this project are documented here. The format follows
 - `Coresignal` client with one pool of connections, a 60-second default timeout for each step of a request with at
   most 10 seconds to connect, and the API key taken from `api_key` or the `CORESIGNAL_API_KEY` environment variable.
   `base_url` is the address of the API without `/cdapi`, `https://api.coresignal.com` by default.
+- Works with httpx 0.27 or newer, below 1.0. The 1.0 development builds of httpx change its API, so httpx 1.0 waits
+  for a later release of the SDK.
 - Automatic retries only for requests that cannot have run: 429 and 503 responses, refused connections and connection
   timeouts. The wait starts at 0.5 seconds and doubles up to 60 seconds, and the API's `Retry-After` is followed for
   up to 60 seconds.
