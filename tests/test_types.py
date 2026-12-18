@@ -75,6 +75,33 @@ class TestGeneratedTypes:
 
         assert {"professional_network_url", "experience_company_professional_network_url"} <= keys
 
+    @pytest.mark.parametrize(
+        "filters",
+        [company_multi_source.MultiSourceCompanyFilters, employee_multi_source.MultiSourceEmployeeFilters],
+    )
+    def test_multi_source_filters_take_is_deleted(self, filters: type) -> None:
+        assert "is_deleted" in optional_keys(filters)
+
+    def test_company_records_carry_processed_at(self) -> None:
+        assert "processed_at" in optional_keys(company_multi_source.MultiSourceCompanyResponseModel)
+
+    def test_employee_experience_carries_location_shorthand_name_and_timestamps(self) -> None:
+        assert {
+            "city",
+            "state",
+            "country",
+            "latitude",
+            "longitude",
+            "company_shorthand_name",
+            "created_at",
+            "updated_at",
+        } <= optional_keys(employee_multi_source.ExperienceItem)
+
+    def test_employee_education_carries_shorthand_name_and_timestamps(self) -> None:
+        assert {"institution_shorthand_name", "created_at", "updated_at"} <= optional_keys(
+            employee_multi_source.EducationItem
+        )
+
     def test_job_company_ids_keep_every_source_id(self) -> None:
         assert {"li_company_id", "gd_company_id", "ind_company_id"} <= optional_keys(job_multi_source.CompanyIdsItem)
 

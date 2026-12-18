@@ -11,6 +11,7 @@ from coresignal import (
     AuthenticationError,
     CollectManyResult,
     CoresignalError,
+    CreditLimitError,
     NotFoundError,
     PaymentRequiredError,
     RateLimitError,
@@ -245,7 +246,7 @@ class TestIterPreview:
             iter_preview(self.pages(), max_pages)
 
 
-class TestCollectMany:
+class CollectManyCase:
     collected: list[object]
 
     @pytest.fixture(autouse=True)
@@ -265,6 +266,8 @@ class TestCollectMany:
     def same(record_id: object) -> object:
         return record_id
 
+
+class TestCollectMany(CollectManyCase):
     def test_collects_each_id_once_in_order(self) -> None:
         result = collect_many(self.collector({}), [3, 1, 3, 2, 1], self.same)
 
@@ -310,6 +313,7 @@ class TestCollectMany:
         assert list(result.records) == [1, 2]
         assert result.errors == {3: stopping}
         assert result.not_collected == [4, 5]
+        assert result.stopped_by is stopping
 
     def test_stops_at_the_first_401(self) -> None:
         bad_key = status_error(AuthenticationError, 401)
@@ -318,6 +322,7 @@ class TestCollectMany:
 
         assert result.errors == {1: bad_key}
         assert result.not_collected == [2]
+        assert result.stopped_by is bad_key
 
     def test_an_error_in_the_arguments_is_raised_once(self) -> None:
         bad_timeout = ValueError("timeout must be greater than 0 seconds.")
@@ -341,7 +346,7 @@ class TestCollectMany:
         assert not self.collected
 
     def test_no_ids_give_an_empty_result(self) -> None:
-        assert collect_many(self.collector({}), [], self.same) == CollectManyResult({}, {}, [])
+        assert collect_many(self.collector({}), [], self.same) == CollectManyResult({}, {}, [], None)
 
     def test_stops_at_the_third_server_error_in_a_row(self) -> None:
         failures: dict[object, Exception] = {record_id: status_error(ServerError, 502) for record_id in (2, 3, 4)}
@@ -352,6 +357,7 @@ class TestCollectMany:
         assert list(result.records) == [1]
         assert list(result.errors) == [2, 3, 4]
         assert result.not_collected == [5, 6]
+        assert result.stopped_by is failures[4]
 
     def test_a_success_or_another_error_starts_the_server_error_count_again(self) -> None:
         failures: dict[object, Exception] = {
@@ -369,6 +375,59 @@ class TestCollectMany:
         assert list(result.records) == [3, 9]
         assert list(result.errors) == [1, 2, 4, 5, 6, 7, 8]
         assert not result.not_collected
+        assert result.stopped_by is None
+
+
+class TestCollectManyCreditLimit(CollectManyCase):
+    def charging(self, charges: dict[object, int | None]) -> Callable[[object], ApiResponse[Any]]:
+        def collect(record_id: object) -> ApiResponse[Any]:
+            self.collected.append(record_id)
+            return page({"id": record_id}, credits_charged=charges.get(record_id))
+
+        return collect
+
+    def test_max_credits_stops_the_run_before_a_collect_that_would_go_over_it(self) -> None:
+        result = collect_many(self.charging({1: 2, 2: 2, 3: 2}), [1, 2, 3, 4], self.same, max_credits=5)
+
+        assert self.collected == [1, 2]
+        assert list(result.records) == [1, 2]
+        assert not result.errors
+        assert result.not_collected == [3, 4]
+        assert isinstance(result.stopped_by, CreditLimitError)
+        assert result.stopped_by.max_credits == 5
+        assert result.stopped_by.credits_charged == 4
+
+    def test_the_first_collect_is_sent_whatever_max_credits_is(self) -> None:
+        result = collect_many(self.charging({1: 3}), [1, 2], self.same, max_credits=1)
+
+        assert self.collected == [1]
+        assert result.not_collected == [2]
+        assert isinstance(result.stopped_by, CreditLimitError)
+
+    def test_a_collect_without_a_charge_counts_nothing_toward_max_credits(self) -> None:
+        result = collect_many(self.charging({1: 2, 2: None, 3: 2, 4: 2}), [1, 2, 3, 4], self.same, max_credits=4)
+
+        assert self.collected == [1, 2, 3]
+        assert result.not_collected == [4]
+
+    def test_a_run_that_ends_within_max_credits_is_not_stopped(self) -> None:
+        result = collect_many(self.charging({1: 2, 2: 2}), [1, 2], self.same, max_credits=4)
+
+        assert self.collected == [1, 2]
+        assert result.stopped_by is None
+
+    def test_without_max_credits_no_charge_stops_the_run(self) -> None:
+        result = collect_many(self.charging({1: 5000, 2: 5000}), [1, 2], self.same)
+
+        assert self.collected == [1, 2]
+        assert result.stopped_by is None
+
+    @pytest.mark.parametrize("max_credits", [0, -1])
+    def test_max_credits_below_1_is_refused_before_any_request(self, max_credits: int) -> None:
+        with pytest.raises(ValueError, match="max_credits"):
+            collect_many(self.collector({}), [1], self.same, max_credits=max_credits)
+
+        assert not self.collected
 
 
 class SearchAndCollectCase:
@@ -423,6 +482,7 @@ class SearchAndCollectCase:
         query: dict[str, Any] | None = None,
         requests_per_second: float = 1000.0,
         resume: SearchAndCollectResume | None = None,
+        max_credits: int | None = None,
     ) -> SearchAndCollectResult[Any]:
         return search_and_collect(
             search,
@@ -432,6 +492,7 @@ class SearchAndCollectCase:
             max_records=max_records,
             requests_per_second=requests_per_second,
             resume=resume,
+            max_credits=max_credits,
         )
 
 
@@ -734,3 +795,56 @@ class TestSearchAndCollectStops(SearchAndCollectCase):
         assert result.stopped_by is timed_out
         assert result.resume is not None
         assert result.resume.pending == (3,)
+
+
+class TestSearchAndCollectCreditLimit(SearchAndCollectCase):
+    def charging(self, charge: int | None) -> Callable[[int], ApiResponse[Any]]:
+        def collect(record_id: int) -> ApiResponse[Any]:
+            self.collected.append(record_id)
+            return page({"id": record_id}, credits_charged=charge)
+
+        return collect
+
+    def test_max_credits_stops_the_run_before_a_collect_with_its_id_pending(self) -> None:
+        result = self.run(self.search(page([1, 2, 3, 4])), self.charging(2), max_credits=5)
+
+        assert self.collected == [1, 2]
+        assert list(result.records) == [1, 2]
+        assert not result.errors
+        assert isinstance(result.stopped_by, CreditLimitError)
+        assert result.stopped_by.max_credits == 5
+        assert result.stopped_by.credits_charged == 4
+        assert result.resume is not None
+        assert result.resume.pending == (3, 4)
+
+    def test_max_credits_stops_the_run_before_the_next_search_page_too(self) -> None:
+        result = self.run(self.search(page([1, 2], next_page_after="c1")), self.charging(2), max_credits=4)
+
+        assert self.searches == [(None, 10)]
+        assert self.collected == [1, 2]
+        assert isinstance(result.stopped_by, CreditLimitError)
+        assert result.resume is not None
+        assert result.resume.after == "c1"
+        assert result.resume.pending == ()
+
+    def test_a_resumed_run_counts_only_its_own_credits(self) -> None:
+        first = self.run(self.search(page([1, 2, 3])), self.charging(2), max_credits=2)
+
+        second = self.run(self.search(), self.charging(2), max_credits=2, resume=first.resume)
+
+        assert self.collected == [1, 2]
+        assert second.resume is not None
+        assert second.resume.pending == (3,)
+
+    def test_a_run_that_reaches_max_records_within_max_credits_is_not_stopped(self) -> None:
+        result = self.run(self.search(page([1, 2, 3])), self.charging(2), max_records=2, max_credits=4)
+
+        assert self.collected == [1, 2]
+        assert result.stopped_by is None
+
+    @pytest.mark.parametrize("max_credits", [0, -1])
+    def test_max_credits_below_1_is_refused_before_any_request(self, max_credits: int) -> None:
+        with pytest.raises(ValueError, match="max_credits"):
+            self.run(self.search(), self.charging(1), max_credits=max_credits)
+
+        assert not self.searches

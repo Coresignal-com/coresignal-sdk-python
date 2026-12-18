@@ -1,9 +1,10 @@
 import copy
+import dataclasses
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any, Final, Generic, TypeVar
+from typing import Any, Final, Generic, Protocol, TypeVar
 
 import httpx
 
@@ -11,6 +12,7 @@ from coresignal._core import is_retryable_transport_error
 from coresignal._errors import (
     AuthenticationError,
     CoresignalError,
+    CreditLimitError,
     PaymentRequiredError,
     RateLimitError,
     RequestValidationError,
@@ -20,6 +22,7 @@ from coresignal._errors import (
 from coresignal._response import ApiResponse
 
 IdT = TypeVar("IdT")
+IdT_co = TypeVar("IdT_co", covariant=True)
 ItemT = TypeVar("ItemT")
 PageT = TypeVar("PageT")
 RecordT = TypeVar("RecordT")
@@ -38,14 +41,17 @@ SEARCH_PAGE_LIMIT: Final = 1000
 SORT_IN_QUERY: Final = "The query has its own sort. Pass the sort as the sort argument instead."
 INVALID_SORT: Final = 'sort must be one field name, such as "_score" or "id".'
 INVALID_MAX_RECORDS: Final = "max_records must be 1 or greater."
+INVALID_MAX_CREDITS: Final = "max_credits must be 1 or greater."
 INVALID_REQUESTS_PER_SECOND: Final = "requests_per_second must be greater than 0."
+INVALID_PENDING_POST_ID: Final = "resume.pending holds {value!r}, which is not a post ID."
+PENDING_AS_ONE_STRING: Final = "resume.pending is one string. Give the pending post IDs as a tuple, such as (post_id,)."
 RESUME_MISMATCH: Final = (
     "resume comes from another search. Pass the query or filters and the sort of the run it came from."
 )
 
 FetchAfter = Callable[[str | int | None], ApiResponse[PageT]]
 FetchPreviewPage = Callable[[int, bool | None, str | None], ApiResponse[list[ItemT]]]
-SearchPage = Callable[[str | int | None, int], ApiResponse[list[int]]]
+SearchPage = Callable[[str | int | None, int], ApiResponse[list[IdT]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,14 +62,18 @@ class CollectManyResult(Generic[IdT, RecordT]):
         records: The record of each collected ID, in the order the IDs were given.
         errors: The error of each ID that failed, such as a ``NotFoundError`` or a ``ValueError`` for an ID that
             ``collect`` does not accept.
-        not_collected: The IDs that were not tried because the run stopped at a ``PaymentRequiredError``, an
-            ``AuthenticationError``, a ``RateLimitError`` or a third ``ServerError`` in a row, in the order they were
-            given. The IDs that stopped it are in ``errors``.
+        not_collected: The IDs that were not tried because the run stopped, in the order they were given. The IDs
+            whose errors stopped it are in ``errors``.
+        stopped_by: The error that stopped the run: a ``PaymentRequiredError``, an ``AuthenticationError``, a
+            ``RateLimitError`` or the third ``ServerError`` in a row, which ``errors`` lists too, or a
+            ``CreditLimitError`` when the next collect would have gone over ``max_credits``. ``None`` when the run
+            tried every ID.
     """
 
     records: dict[IdT, RecordT]
     errors: dict[IdT, CoresignalError | ValueError]
     not_collected: list[IdT]
+    stopped_by: CoresignalError | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +111,8 @@ class SearchAndCollectResult(Generic[RecordT]):
             key at the same time are counted too.
         stopped_by: The error that stopped the run before ``max_records``: a ``PaymentRequiredError``, an
             ``AuthenticationError``, a ``RateLimitError``, a ``TransportError``, a ``RequestValidationError``, the
-            third ``ServerError`` in a row, or an error from a search request. ``None`` when the run was not stopped.
+            third ``ServerError`` in a row, an error from a search request, or a ``CreditLimitError`` when the next
+            collect would have gone over ``max_credits``. ``None`` when the run was not stopped.
         resume: Pass it as ``resume`` to carry on from where this run stopped, after an error or to collect more
             than ``max_records``. ``None`` when every match was tried.
     """
@@ -112,6 +123,59 @@ class SearchAndCollectResult(Generic[RecordT]):
     credits_used: int | None
     stopped_by: CoresignalError | None
     resume: SearchAndCollectResume | None
+
+
+@dataclass(frozen=True, slots=True)
+class PostSearchAndCollectResume:
+    """Where a Posts ``search_and_collect`` run stopped. Pass it back as ``resume`` to carry on from there.
+
+    It is ``SearchAndCollectResume`` with the post IDs as the strings the Posts searches return.
+
+    Attributes:
+        query: The query or the filters of the run. A resumed run must use the same ones.
+        sort: The field the run sorted by. A resumed run must use the same sort.
+        after: The cursor of the next search page, or ``None`` when no page is left or none was fetched yet.
+        more_pages: Whether the search has pages left to fetch.
+        pending: The post IDs the search found that were not collected yet, in search order.
+        total_results: How many posts the query matched, from the last search page.
+    """
+
+    query: Mapping[str, Any]
+    sort: str
+    after: str | int | None
+    more_pages: bool
+    pending: tuple[str, ...]
+    total_results: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class PostSearchAndCollectResult(Generic[RecordT]):
+    """What a Posts ``search_and_collect`` got: the posts in the order of the sort, and where to carry on.
+
+    It is ``SearchAndCollectResult`` with the post IDs as the strings the Posts searches return.
+
+    Attributes:
+        records: The post of each collected ID, in the order of the sort.
+        errors: The error of each ID whose post could not be collected, such as a ``NotFoundError`` for a post
+            removed since the search. These do not count toward ``max_records``.
+        total_results: How many posts the query matched in all, or ``None`` when no search page came back.
+        credits_used: The credits this run used: the balance the API reported before its first request minus the
+            balance after its last one. ``None`` when the API sent no balance. Other requests made with the same API
+            key at the same time are counted too.
+        stopped_by: The error that stopped the run before ``max_records``: a ``PaymentRequiredError``, an
+            ``AuthenticationError``, a ``RateLimitError``, a ``TransportError``, a ``RequestValidationError``, the
+            third ``ServerError`` in a row, an error from a search request, or a ``CreditLimitError`` when the next
+            collect would have gone over ``max_credits``. ``None`` when the run was not stopped.
+        resume: Pass it as ``resume`` to carry on from where this run stopped, after an error or to collect more
+            than ``max_records``. ``None`` when every match was tried.
+    """
+
+    records: dict[str, RecordT]
+    errors: dict[str, CoresignalError]
+    total_results: int | None
+    credits_used: int | None
+    stopped_by: CoresignalError | None
+    resume: PostSearchAndCollectResume | None
 
 
 class Paginator(Generic[ItemT, PageT]):
@@ -238,29 +302,38 @@ def collect_many(
     collect: Callable[[IdT], ApiResponse[RecordT]],
     ids: Iterable[IdT],
     key: Callable[[IdT], object],
+    *,
+    max_credits: int | None = None,
 ) -> CollectManyResult[IdT, RecordT]:
     if isinstance(ids, str | bytes):
         raise TypeError(SINGLE_STRING_IDS)
     if isinstance(ids, Mapping):
         raise TypeError(MAPPING_IDS)
+    limit = _CreditLimit(max_credits)
     records: dict[IdT, RecordT] = {}
     errors: dict[IdT, CoresignalError | ValueError] = {}
     pending = _ids_to_collect(ids, key, errors)
     server_errors_in_a_row = 0
     for position, record_id in enumerate(pending):
+        reached = limit.reached()
+        if reached is not None:
+            return CollectManyResult(records, errors, pending[position:], reached)
         try:
-            records[record_id] = collect(record_id).data
+            response = collect(record_id)
         except STOPPING_ERRORS as error:
             errors[record_id] = error
-            return CollectManyResult(records, errors, pending[position + 1 :])
+            return CollectManyResult(records, errors, pending[position + 1 :], error)
         except ServerError as error:
             errors[record_id] = error
             server_errors_in_a_row += 1
             if server_errors_in_a_row == MAX_SERVER_ERRORS_IN_A_ROW:
-                return CollectManyResult(records, errors, pending[position + 1 :])
+                return CollectManyResult(records, errors, pending[position + 1 :], error)
             continue
         except CoresignalError as error:
             errors[record_id] = error
+        else:
+            limit.observe(response)
+            records[record_id] = response.data
         server_errors_in_a_row = 0
     return CollectManyResult(records, errors, [])
 
@@ -283,7 +356,7 @@ def _ids_to_collect(
 
 
 def search_and_collect(  # noqa: PLR0913  # pylint: disable=too-many-arguments
-    search: SearchPage,
+    search: SearchPage[int],
     collect: Callable[[int], ApiResponse[RecordT]],
     *,
     query: Mapping[str, Any],
@@ -291,17 +364,18 @@ def search_and_collect(  # noqa: PLR0913  # pylint: disable=too-many-arguments
     max_records: int,
     requests_per_second: float,
     resume: SearchAndCollectResume | None,
+    max_credits: int | None = None,
 ) -> SearchAndCollectResult[RecordT]:
-    checked_sort(query, sort)
-    if max_records < 1:
-        raise ValueError(INVALID_MAX_RECORDS)
-    if not requests_per_second > 0:
-        raise ValueError(INVALID_REQUESTS_PER_SECOND)
-    if resume is not None and (dict(resume.query) != dict(query) or resume.sort != sort):
-        raise ValueError(RESUME_MISMATCH)
-    run = _SearchAndCollectRun(search, collect, _Pacer(requests_per_second), resume)
-    run.run(max_records, min(max_records, SEARCH_PAGE_LIMIT))
-    more_left = bool(run.pending) or run.more_pages
+    run = finished_run(
+        search,
+        collect,
+        query=query,
+        sort=sort,
+        max_records=max_records,
+        requests_per_second=requests_per_second,
+        resume=resume,
+        max_credits=max_credits,
+    )
     return SearchAndCollectResult(
         records=run.records,
         errors=run.errors,
@@ -316,9 +390,97 @@ def search_and_collect(  # noqa: PLR0913  # pylint: disable=too-many-arguments
             pending=tuple(run.pending),
             total_results=run.total_results,
         )
-        if more_left
+        if run.more_left
         else None,
     )
+
+
+def search_and_collect_posts(  # noqa: PLR0913  # pylint: disable=too-many-arguments
+    search: SearchPage[str],
+    collect: Callable[[str], ApiResponse[RecordT]],
+    *,
+    query: Mapping[str, Any],
+    sort: str,
+    max_records: int,
+    requests_per_second: float,
+    resume: PostSearchAndCollectResume | None,
+    max_credits: int | None = None,
+) -> PostSearchAndCollectResult[RecordT]:
+    run = finished_run(
+        search,
+        collect,
+        query=query,
+        sort=sort,
+        max_records=max_records,
+        requests_per_second=requests_per_second,
+        resume=resume,
+        max_credits=max_credits,
+    )
+    return PostSearchAndCollectResult(
+        records=run.records,
+        errors=run.errors,
+        total_results=run.total_results,
+        credits_used=run.credits.used,
+        stopped_by=run.stopped_by,
+        resume=PostSearchAndCollectResume(
+            query=copy.deepcopy(dict(query)),
+            sort=sort,
+            after=run.after,
+            more_pages=run.more_pages,
+            pending=tuple(run.pending),
+            total_results=run.total_results,
+        )
+        if run.more_left
+        else None,
+    )
+
+
+def checked_post_resume(
+    resume: PostSearchAndCollectResume | None, checked_id: Callable[[Any], int]
+) -> PostSearchAndCollectResume | None:
+    if resume is None:
+        return None
+    if isinstance(resume.pending, str | bytes):
+        raise TypeError(PENDING_AS_ONE_STRING)
+    pending: list[str] = []
+    for post_id in resume.pending:
+        try:
+            pending.append(str(checked_id(post_id)))
+        except (TypeError, ValueError) as error:
+            raise ValueError(INVALID_PENDING_POST_ID.format(value=post_id)) from error
+    return dataclasses.replace(resume, pending=tuple(pending))
+
+
+def finished_run(  # noqa: PLR0913  # pylint: disable=too-many-arguments
+    search: SearchPage[IdT],
+    collect: Callable[[IdT], ApiResponse[RecordT]],
+    *,
+    query: Mapping[str, Any],
+    sort: str,
+    max_records: int,
+    requests_per_second: float,
+    resume: "_ResumePoint[IdT] | None",
+    max_credits: int | None = None,
+) -> "_SearchAndCollectRun[IdT, RecordT]":
+    checked_sort(query, sort)
+    if max_records < 1:
+        raise ValueError(INVALID_MAX_RECORDS)
+    if not requests_per_second > 0:
+        raise ValueError(INVALID_REQUESTS_PER_SECOND)
+    if resume is not None and (dict(resume.query) != dict(query) or resume.sort != sort):
+        raise ValueError(RESUME_MISMATCH)
+    run: _SearchAndCollectRun[IdT, RecordT] = _SearchAndCollectRun(
+        search, collect, _Pacer(requests_per_second), _CreditLimit(max_credits)
+    )
+    if resume is not None:
+        run.carry_on(
+            after=resume.after,
+            more_pages=resume.more_pages,
+            pending=resume.pending,
+            total_results=resume.total_results,
+        )
+    run.run(max_records, min(max_records, SEARCH_PAGE_LIMIT))
+    return run
 
 
 def checked_sort(query: Mapping[str, Any], sort: str) -> None:
@@ -331,6 +493,26 @@ def checked_sort(query: Mapping[str, Any], sort: str) -> None:
 def never_reached_the_api(error: TransportError) -> bool:
     cause = error.__cause__
     return isinstance(cause, httpx.RequestError) and is_retryable_transport_error(cause)
+
+
+class _ResumePoint(Protocol[IdT_co]):
+    @property
+    def query(self) -> Mapping[str, Any]: ...
+
+    @property
+    def sort(self) -> str: ...
+
+    @property
+    def after(self) -> str | int | None: ...
+
+    @property
+    def more_pages(self) -> bool: ...
+
+    @property
+    def pending(self) -> tuple[IdT_co, ...]: ...
+
+    @property
+    def total_results(self) -> int | None: ...
 
 
 class _Pacer:
@@ -365,36 +547,71 @@ class _CreditsUsed:
         return self._before - self._after
 
 
-class _SearchAndCollectRun(Generic[RecordT]):  # pylint: disable=too-many-instance-attributes
+class _CreditLimit:
+    def __init__(self, max_credits: int | None) -> None:
+        if max_credits is not None and max_credits < 1:
+            raise ValueError(INVALID_MAX_CREDITS)
+        self._max_credits = max_credits
+        self._charged = 0
+        self._last_collect = 0
+
+    def observe(self, collected: ApiResponse[Any]) -> None:
+        if collected.credits_charged is None:
+            return
+        self._charged += collected.credits_charged
+        self._last_collect = collected.credits_charged
+
+    def reached(self) -> CreditLimitError | None:
+        if self._max_credits is None or self._charged + self._last_collect <= self._max_credits:
+            return None
+        return CreditLimitError(max_credits=self._max_credits, credits_charged=self._charged)
+
+
+class _SearchAndCollectRun(Generic[IdT, RecordT]):  # pylint: disable=too-many-instance-attributes
     def __init__(
         self,
-        search: SearchPage,
-        collect: Callable[[int], ApiResponse[RecordT]],
+        search: SearchPage[IdT],
+        collect: Callable[[IdT], ApiResponse[RecordT]],
         pacer: _Pacer,
-        resume: SearchAndCollectResume | None,
+        limit: _CreditLimit,
     ) -> None:
         self._search = search
         self._collect = collect
         self._pacer = pacer
-        self.pending: deque[int] = deque(resume.pending if resume else ())
-        self.after: str | int | None = resume.after if resume else None
-        self.more_pages = resume.more_pages if resume else True
-        self.total_results: int | None = resume.total_results if resume else None
-        self.records: dict[int, RecordT] = {}
-        self.errors: dict[int, CoresignalError] = {}
+        self._limit = limit
+        self.pending: deque[IdT] = deque()
+        self.after: str | int | None = None
+        self.more_pages = True
+        self.total_results: int | None = None
+        self.records: dict[IdT, RecordT] = {}
+        self.errors: dict[IdT, CoresignalError] = {}
         self.stopped_by: CoresignalError | None = None
         self.credits = _CreditsUsed()
-        self._seen: set[int] = set(self.pending)
-        self._server_errors_in_a_row: list[int] = []
+        self._seen: set[IdT] = set()
+        self._server_errors_in_a_row: list[IdT] = []
+
+    def carry_on(
+        self, *, after: str | int | None, more_pages: bool, pending: Iterable[IdT], total_results: int | None
+    ) -> None:
+        self.pending.extend(dict.fromkeys(pending))
+        self._seen.update(self.pending)
+        self.after = after
+        self.more_pages = more_pages
+        self.total_results = total_results
+
+    @property
+    def more_left(self) -> bool:
+        return bool(self.pending) or self.more_pages
 
     def run(self, max_records: int, page_size: int) -> None:
-        while len(self.records) < max_records and self.stopped_by is None:
+        while len(self.records) < max_records and self.stopped_by is None and self.more_left:
+            self.stopped_by = self._limit.reached()
+            if self.stopped_by is not None:
+                return
             if self.pending:
                 self._collect_next()
-            elif self.more_pages:
-                self._search_next(page_size)
             else:
-                return
+                self._search_next(page_size)
 
     def _search_next(self, page_size: int) -> None:
         self._pacer.wait()
@@ -452,4 +669,5 @@ class _SearchAndCollectRun(Generic[RecordT]):  # pylint: disable=too-many-instan
             return
         self._server_errors_in_a_row.clear()
         self.credits.observe(response)
+        self._limit.observe(response)
         self.records[record_id] = response.data

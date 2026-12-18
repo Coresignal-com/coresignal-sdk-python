@@ -189,6 +189,36 @@ class TestGetQueryByNlQuery:
         assert isinstance(result.search_error, RequestValidationError)
         assert result.search_error.message == "Sort field is not allowed"
 
+    def test_returns_a_generated_query_the_sdk_refuses_to_search_with_the_refusal_as_the_search_error(self) -> None:
+        wrapped: dict[str, object] = {"query": {"match_all": {}}}
+        self.httpx_mock.add_response(
+            method="POST", url=FAST, json={"entity": "company", "query": {"query": wrapped, "sort": ["_score"]}}
+        )
+
+        result = self.client.agentic_search.get_query_by_nl_query(PROMPT, entity="company")
+
+        assert result.query == wrapped
+        assert result.total_results is None
+        assert isinstance(result.search_error, CoresignalError)
+        assert 'top-level "query" key' in str(result.search_error)
+        assert isinstance(result.search_error.__cause__, ValueError)
+        assert len(requests_sent(self.httpx_mock)) == 1
+
+    def test_returns_a_generated_query_over_the_length_limit_with_the_refusal_as_the_search_error(self) -> None:
+        long_query: dict[str, object] = {"terms": {"id": list(range(1_000_000, 1_002_000))}}
+        self.httpx_mock.add_response(
+            method="POST", url=FAST, json={"entity": "company", "query": {"query": long_query, "sort": ["_score"]}}
+        )
+
+        result = self.client.agentic_search.get_query_by_nl_query(PROMPT, entity="company")
+
+        assert result.query == long_query
+        assert result.total_results is None
+        assert isinstance(result.search_error, CoresignalError)
+        assert "over 15,000" in str(result.search_error)
+        assert isinstance(result.search_error.__cause__, ValueError)
+        assert len(requests_sent(self.httpx_mock)) == 1
+
     def test_raises_when_the_query_cannot_be_generated(self) -> None:
         self.httpx_mock.add_response(
             method="POST", url=FAST, status_code=422, json={"detail": "Could not determine the entity"}

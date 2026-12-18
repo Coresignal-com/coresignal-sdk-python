@@ -1,8 +1,10 @@
+import errno
 import io
 import re
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Self
 
 import httpx
 import pytest
@@ -18,6 +20,7 @@ from coresignal import (
     PaymentRequiredError,
     RequestValidationError,
     TransportError,
+    WaitProgress,
 )
 
 BASE_URL = "https://api.example.com"
@@ -35,6 +38,9 @@ PREPARING = {"message": "still being prepared"}
 DATASETS = ["company_multi_source", "employee_multi_source", "job_multi_source"]
 CONNECTION_RESET = "connection reset"
 RENAME_REFUSED = "rename refused"
+REMOVE_REFUSED = "remove refused"
+DISK_FULL = "No space left on device"
+STOP_WAITING = "stop waiting"
 
 
 class Clock:
@@ -62,6 +68,39 @@ class BrokenStream(httpx.SyncByteStream):
     def __iter__(self) -> Iterator[bytes]:
         yield b"half of the file"
         raise httpx.ReadError(CONNECTION_RESET)
+
+
+def refusing_removal(removed: list[Path]) -> Callable[..., None]:
+    def refuse(path: Path, *_: object, **__: object) -> None:
+        removed.append(path)
+        raise PermissionError(REMOVE_REFUSED)
+
+    return refuse
+
+
+class FileOnAFullDisk:
+    def __init__(self, path: Path) -> None:
+        self.file = io.FileIO(path, "x")
+        self.closed = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def write(self, data: bytes) -> int:
+        return self.file.write(data)
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.file.close()
+            raise OSError(errno.ENOSPC, DISK_FULL)
+
+
+def open_on_a_full_disk(path: Path, *_: object, **__: object) -> FileOnAFullDisk:
+    return FileOnAFullDisk(path)
 
 
 class TwoHalves(httpx.SyncByteStream):
@@ -155,7 +194,7 @@ class TestBulkCollect:
 
         assert not self.httpx_mock.get_requests()
 
-    @pytest.mark.parametrize("value", [0, -1, True, "abc", "1.5", 1.5, None])
+    @pytest.mark.parametrize("value", [0, -1, True, "abc", "1.5", 1.5, None, "٤٢", "\uff17\uff15"])
     def test_bulk_collect_ids_refuses_a_value_that_is_not_an_id_without_a_request(self, value: object) -> None:
         with pytest.raises(ValueError, match="positive whole number"):
             self.client.job_multi_source.bulk_collect_ids([1, value])  # type: ignore[list-item]
@@ -262,6 +301,19 @@ class TestFiles:
         with pytest.raises(error_class):
             self.client.data_requests.files(REQUEST_ID)
 
+    def test_a_request_short_of_credits_hints_to_collect_fewer_records(self) -> None:
+        self.httpx_mock.add_response(
+            method="GET", url=FILES_URL, status_code=402, json={"detail": "Not enough credits"}
+        )
+
+        with pytest.raises(PaymentRequiredError) as raised:
+            self.client.data_requests.files(REQUEST_ID)
+
+        assert raised.value.hint == (
+            "Collect fewer records, with limit or fewer IDs, or discuss your credit needs with your account manager or "
+            "explore available plans in the self-service platform."
+        )
+
 
 class TestWaitForFiles:
     client: Coresignal
@@ -312,6 +364,59 @@ class TestWaitForFiles:
             self.client.data_requests.wait_for_files(REQUEST_ID)
 
         assert self.clock.sleeps == [10.0]
+
+    def test_on_progress_hears_of_each_check_that_finds_no_files(self) -> None:
+        self.httpx_mock.add_response(url=FILES_URL, status_code=202, json=PREPARING)
+        self.httpx_mock.add_response(url=FILES_URL, status_code=202, json=PREPARING)
+        self.httpx_mock.add_response(url=FILES_URL, json=READY)
+        heard: list[WaitProgress] = []
+
+        assert self.client.data_requests.wait_for_files(REQUEST_ID, on_progress=heard.append) == [FILE_NAME]
+        assert heard == [
+            WaitProgress(request_id=REQUEST_ID, polls=1, waited=0.0),
+            WaitProgress(request_id=REQUEST_ID, polls=2, waited=10.0),
+        ]
+
+    def test_on_progress_is_not_called_when_the_files_are_ready_at_once(self) -> None:
+        self.httpx_mock.add_response(url=FILES_URL, json=READY)
+        heard: list[WaitProgress] = []
+
+        self.client.data_requests.wait_for_files(REQUEST_ID, on_progress=heard.append)
+
+        assert not heard
+
+    def test_on_progress_hears_of_the_last_check_before_the_timeout(self) -> None:
+        self.httpx_mock.add_response(url=FILES_URL, status_code=202, json=PREPARING, is_reusable=True)
+        heard: list[WaitProgress] = []
+
+        with pytest.raises(TimeoutError):
+            self.client.data_requests.wait_for_files(REQUEST_ID, max_wait=15, on_progress=heard.append)
+
+        assert [(progress.polls, progress.waited) for progress in heard] == [(1, 0.0), (2, 10.0), (3, 15.0)]
+
+    def test_on_progress_gets_the_request_id_without_surrounding_spaces(self) -> None:
+        self.httpx_mock.add_response(url=FILES_URL, status_code=202, json=PREPARING)
+        self.httpx_mock.add_response(url=FILES_URL, json=READY)
+        heard: list[WaitProgress] = []
+
+        self.client.data_requests.wait_for_files(f" {REQUEST_ID}\n", on_progress=heard.append)
+
+        assert [progress.request_id for progress in heard] == [REQUEST_ID]
+
+    def test_an_error_in_on_progress_ends_the_wait_and_is_raised(self) -> None:
+        self.httpx_mock.add_response(url=FILES_URL, status_code=202, json=PREPARING)
+        heard: list[WaitProgress] = []
+
+        def stop(progress: WaitProgress) -> None:
+            heard.append(progress)
+            raise RuntimeError(STOP_WAITING)
+
+        with pytest.raises(RuntimeError, match=STOP_WAITING):
+            self.client.data_requests.wait_for_files(REQUEST_ID, on_progress=stop)
+
+        assert [progress.polls for progress in heard] == [1]
+        assert not self.clock.sleeps
+        assert len(self.httpx_mock.get_requests()) == 1
 
     @pytest.mark.parametrize(("poll_interval", "max_wait"), [(0, 60), (-1, 60), (10, 0), (10, -5)])
     def test_a_wait_that_is_not_positive_fails_without_a_request(self, poll_interval: float, max_wait: float) -> None:
@@ -509,3 +614,62 @@ class TestDownload:
             self.client.data_requests.download(REQUEST_ID, file_name, tmp_path / "file.json.gz")
 
         assert not self.httpx_mock.get_requests()
+
+
+class TestPartFileCleanup:
+    client: Coresignal
+    httpx_mock: HTTPXMock
+    tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch
+
+    @pytest.fixture(autouse=True)
+    def setup(self, client: Coresignal, httpx_mock: HTTPXMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.client = client
+        self.httpx_mock = httpx_mock
+        self.tmp_path = tmp_path
+        self.monkeypatch = monkeypatch
+
+    def test_a_part_file_that_cannot_be_removed_does_not_hide_the_error_of_the_download(self) -> None:
+        self.httpx_mock.add_callback(lambda _: httpx.Response(200, stream=BrokenStream()), url=FILE_URL)
+        removed: list[Path] = []
+        self.monkeypatch.setattr(Path, "unlink", refusing_removal(removed))
+
+        with pytest.raises(TransportError, match=CONNECTION_RESET):
+            self.client.data_requests.download(REQUEST_ID, FILE_NAME, self.tmp_path / "file.json.gz")
+
+        assert [path.suffix for path in removed] == [".part"]
+        assert list(self.tmp_path.iterdir()) == removed
+
+    def test_a_rename_that_fails_keeps_its_error_when_the_part_file_cannot_be_removed(self) -> None:
+        self.httpx_mock.add_response(method="GET", url=FILE_URL, content=CONTENT)
+
+        def fail_to_rename(_: Path, __: Path) -> Path:
+            raise PermissionError(RENAME_REFUSED)
+
+        removed: list[Path] = []
+        self.monkeypatch.setattr(Path, "replace", fail_to_rename)
+        self.monkeypatch.setattr(Path, "unlink", refusing_removal(removed))
+
+        with pytest.raises(PermissionError, match=RENAME_REFUSED):
+            self.client.data_requests.download(REQUEST_ID, FILE_NAME, self.tmp_path / "file.json.gz")
+
+        assert [path.suffix for path in removed] == [".part"]
+        assert list(self.tmp_path.iterdir()) == removed
+
+    def test_a_part_file_that_cannot_be_closed_does_not_hide_the_error_of_the_download(self) -> None:
+        self.httpx_mock.add_callback(lambda _: httpx.Response(200, stream=BrokenStream()), url=FILE_URL)
+        self.monkeypatch.setattr(Path, "open", open_on_a_full_disk)
+
+        with pytest.raises(TransportError, match=CONNECTION_RESET):
+            self.client.data_requests.download(REQUEST_ID, FILE_NAME, self.tmp_path / "file.json.gz")
+
+        assert not list(self.tmp_path.iterdir())
+
+    def test_a_part_file_that_cannot_be_closed_after_a_full_download_raises_its_error(self) -> None:
+        self.httpx_mock.add_response(method="GET", url=FILE_URL, content=CONTENT)
+        self.monkeypatch.setattr(Path, "open", open_on_a_full_disk)
+
+        with pytest.raises(OSError, match=DISK_FULL):
+            self.client.data_requests.download(REQUEST_ID, FILE_NAME, self.tmp_path / "file.json.gz")
+
+        assert not list(self.tmp_path.iterdir())

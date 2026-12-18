@@ -329,6 +329,10 @@ class MultiSourceEmployeeFilters(TypedDict, total=False):
     """
     Latest record update date.
     """
+    is_deleted: int | None
+    """
+    1 returns only deleted profiles, 0 only profiles that are not deleted. Leave it out to get both.
+    """
     exclude_headline: str | list[str] | None
     """
     Profile headline.
@@ -582,6 +586,7 @@ class EducationItem(TypedDict, total=False):
     institution_url: str | None
     institution_website: str | None
     institution_name: str | None
+    institution_shorthand_name: str | None
     institution_id: int | None
     institution_full_address: str | None
     institution_country_iso2: str | None
@@ -595,6 +600,8 @@ class EducationItem(TypedDict, total=False):
     date_from_year: int | None
     date_to_year: int | None
     activities_and_societies: str | None
+    created_at: str | None
+    updated_at: str | None
     order_in_profile: int | None
 
 
@@ -605,6 +612,11 @@ class ExperienceItem(TypedDict, total=False):
     department: str | None
     management_level: str | None
     location: str | None
+    city: str | None
+    state: str | None
+    country: str | None
+    latitude: float | None
+    longitude: float | None
     description: str | None
     date_from: str | None
     date_from_year: int | None
@@ -615,6 +627,7 @@ class ExperienceItem(TypedDict, total=False):
     duration_months: int | None
     company_id: int | None
     company_name: str | None
+    company_shorthand_name: str | None
     company_type: str | None
     company_founded_year: int | None
     company_followers_count: int | None
@@ -649,6 +662,8 @@ class ExperienceItem(TypedDict, total=False):
     company_offerings: list[str] | None
     company_is_saas: int | None
     company_business_model: list[str] | None
+    created_at: str | None
+    updated_at: str | None
     order_in_profile: int | None
 
 

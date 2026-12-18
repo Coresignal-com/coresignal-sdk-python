@@ -144,6 +144,9 @@ class AgenticSearch:
             total_results = page.total_results
         except CoresignalError as error:
             search_error = error
+        except ValueError as error:
+            search_error = CoresignalError(str(error))
+            search_error.__cause__ = error
         return NlQueryResult(
             entity=found_entity,
             query=query,

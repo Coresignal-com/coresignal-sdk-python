@@ -39,9 +39,14 @@ class APIStatusError(CoresignalError):
         attempts: How many times the request was sent, retries included.
         retry_after: Seconds the API asked to wait before trying again, from its ``Retry-After`` header, or
             ``None`` when it did not say. The API sends it with 429 responses and sometimes with 503.
+        hint: What to do next, for a 401, 402, 403 or 429, such as checking the API key or getting more credits,
+            or ``None`` for any other status. ``str(error)`` prints it after the server's message.
+        correlation_id: The ID of the request, from the response's ``x-correlation-id`` header, or ``None`` when
+            the response has none. Include it when you contact support about this call.
     """
 
     retry_after: float | None = None
+    hint: str | None = None
 
     def __init__(
         self,
@@ -67,10 +72,15 @@ class APIStatusError(CoresignalError):
         self.body = body
         self.headers = dict(headers)
         self.attempts = attempts
+        self.correlation_id = self.headers.get("x-correlation-id")
 
     def __str__(self) -> str:
-        """Return the status code followed by the server's message."""
-        return f"{self.status_code} {self.message}"
+        """Return the status code followed by the server's message, and the hint when there is one."""
+        text = f"{self.status_code} {self.message}"
+        if self.hint is None:
+            return text
+        stop = "" if self.message.endswith((".", "!", "?")) else "."
+        return f"{text}{stop} Hint: {self.hint}"
 
 
 class RequestValidationError(APIStatusError):
@@ -90,6 +100,21 @@ class PaymentRequiredError(APIStatusError):
 
 class NotFoundError(APIStatusError):
     """The requested record or page does not exist (404)."""
+
+
+class NoRecordsError(NotFoundError):
+    """A Bulk Collect matched no records (404), so there is nothing to deliver.
+
+    ``iter_bulk_collect_ids`` and ``iter_bulk_collect_es_dsl`` raise it when their request, or every one of their
+    requests, matched no records. It is a ``NotFoundError``, so code that catches that catches it too. Any other 404,
+    such as a file that cannot be downloaded, raises a plain ``NotFoundError``. ``client.data_requests`` raises a plain
+    ``NotFoundError`` for a request that matched no records too, since the API answers the same 404 once 30 days have
+    passed since a request.
+    """
+
+
+def no_records(error: NotFoundError) -> NoRecordsError:
+    return _restore_error(NoRecordsError, error.args, vars(error))
 
 
 class RateLimitError(APIStatusError):
@@ -129,3 +154,35 @@ class TransportError(CoresignalError):
         super().__init__(message)
         self.message = message
         self.attempts = attempts
+
+
+class CreditLimitError(CoresignalError):
+    """A run stopped because its next collect would have taken the credits it was charged over ``max_credits``.
+
+    ``collect_many``, ``search_and_collect`` and ``search_filter_and_collect`` do not raise it: they return it as
+    ``stopped_by``. The run stops before its next request, a search page or a collect, and does not send it.
+    ``search_and_collect`` carries on from there with ``resume``, and ``collect_many`` lists the IDs it did not try in
+    ``not_collected``.
+
+    Attributes:
+        message: What stopped the run.
+        max_credits: The ``max_credits`` the run was given.
+        credits_charged: The credits the run was charged, added up from the ``x-credits-charged`` header of its
+            collects.
+    """
+
+    def __init__(self, *, max_credits: int, credits_charged: int) -> None:
+        """Create the error.
+
+        Args:
+            max_credits: The ``max_credits`` the run was given.
+            credits_charged: The credits the run was charged.
+        """
+        message = (
+            f"The run stopped at max_credits={max_credits}: it was charged {credits_charged} credits, and the next "
+            "collect would go over the limit."
+        )
+        super().__init__(message)
+        self.message = message
+        self.max_credits = max_credits
+        self.credits_charged = credits_charged

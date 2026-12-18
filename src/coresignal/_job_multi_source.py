@@ -1,23 +1,36 @@
 # ruff: noqa: PLR0913
 # pylint: disable=too-many-arguments
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from functools import partial
 from typing import Any, Final, SupportsIndex
 
 from coresignal._core import (
     RequestOptions,
     SendRequest,
+    checked_query,
     es_dsl_body,
     json_object,
     positive_whole_number,
     query_params,
+    search_body,
+    searched_query,
 )
-from coresignal._data_requests import bulk_ids
+from coresignal._data_requests import (
+    DEFAULT_MAX_WAIT,
+    DEFAULT_POLL_INTERVAL,
+    DataRequests,
+    WaitProgress,
+    bulk_id_batches,
+    bulk_ids,
+    bulk_records,
+)
 from coresignal._paging import (
     DEFAULT_REQUESTS_PER_SECOND,
     CollectManyResult,
     Paginator,
     SearchAndCollectResult,
     SearchAndCollectResume,
+    checked_sort,
     collect_many,
     iter_after,
     iter_preview,
@@ -43,13 +56,15 @@ class JobMultiSource:
     one request.
     """
 
-    def __init__(self, send: SendRequest) -> None:
+    def __init__(self, send: SendRequest, data_requests: DataRequests) -> None:
         """Create the endpoint group. The client does this; you do not need to.
 
         Args:
             send: The client's request method.
+            data_requests: The client's ``data_requests`` group, which the ``iter_bulk_collect`` functions use.
         """
         self._send = send
+        self._data_requests = data_requests
 
     def collect(
         self,
@@ -94,7 +109,7 @@ class JobMultiSource:
         """Search jobs with an Elasticsearch Query DSL query and get the IDs of the matches.
 
         Args:
-            query: The query, written in Elasticsearch Query DSL.
+            query: The query, written in Elasticsearch Query DSL: what the API takes as ``query``, not the whole body.
             sort: Fields to sort by, for example ``["_score"]`` or ``["id"]``.
             items_per_page: How many IDs to return per page, from 1 to 1000.
             after: The cursor for the next page, from ``next_page_after`` of the previous response.
@@ -109,7 +124,7 @@ class JobMultiSource:
             "POST",
             f"{BASE_PATH}/search/es_dsl",
             params=query_params(items_per_page=items_per_page, after=after),
-            json_body=es_dsl_body(query, sort),
+            json_body=search_body(query, sort),
             options=RequestOptions(timeout=timeout, max_retries=max_retries),
         )
 
@@ -127,7 +142,7 @@ class JobMultiSource:
         """Search jobs with an Elasticsearch Query DSL query and get a short preview of each match.
 
         Args:
-            query: The query, written in Elasticsearch Query DSL.
+            query: The query, written in Elasticsearch Query DSL: what the API takes as ``query``, not the whole body.
             sort: Fields to sort by, for example ``["_score"]`` or ``["id"]``.
             page: The page to return, from 1 to 50.
             snapshot: Set to ``True`` on page 1 to keep later pages consistent; the response then carries a
@@ -143,7 +158,7 @@ class JobMultiSource:
             "POST",
             f"{BASE_PATH}/search/es_dsl/preview",
             params=query_params(page=page, snapshot=snapshot, snapshot_token=snapshot_token),
-            json_body=es_dsl_body(query, sort),
+            json_body=search_body(query, sort),
             options=RequestOptions(timeout=timeout, max_retries=max_retries),
         )
 
@@ -165,7 +180,7 @@ class JobMultiSource:
         unchanged.
 
         Args:
-            query: The query, written in Elasticsearch Query DSL.
+            query: The query, written in Elasticsearch Query DSL: what the API takes as ``query``, not the whole body.
             sort: Fields to sort by, for example ``["_score"]`` or ``["id"]``.
             items_per_page: How many IDs to return per page, from 1 to 1000.
             after: The cursor for the next page, from ``next_page_after`` of the previous response.
@@ -183,7 +198,7 @@ class JobMultiSource:
             "POST",
             f"{BASE_PATH}/semantic_search/es_dsl",
             params=query_params(items_per_page=items_per_page, threshold=threshold, boost=boost, after=after),
-            json_body=es_dsl_body(query, sort),
+            json_body=search_body(query, sort),
             options=RequestOptions(timeout=timeout, max_retries=max_retries),
         )
 
@@ -203,7 +218,7 @@ class JobMultiSource:
         ``next_page_after``, until the API sends no more cursor.
 
         Args:
-            query: The query, written in Elasticsearch Query DSL.
+            query: The query, written in Elasticsearch Query DSL: what the API takes as ``query``, not the whole body.
             sort: Fields to sort by, for example ``["_score"]`` or ``["id"]``.
             items_per_page: How many IDs to get per request, from 1 to 1000.
             after: A ``next_page_after`` cursor to continue from. Paging starts on the first page when omitted.
@@ -242,7 +257,7 @@ class JobMultiSource:
         results. Paging stops after the page that reaches ``total_results``, at an empty page, or after page 50.
 
         Args:
-            query: The query, written in Elasticsearch Query DSL.
+            query: The query, written in Elasticsearch Query DSL: what the API takes as ``query``, not the whole body.
             sort: Fields to sort by, for example ``["_score"]`` or ``["id"]``.
             max_pages: The most pages to request, from 1 to 50. Up to 50 pages are requested when omitted.
             timeout: Seconds to wait at each step of each request, instead of the client's timeout.
@@ -287,7 +302,7 @@ class JobMultiSource:
         synonyms that were added are in each page's ``metadata``, through ``pages()``.
 
         Args:
-            query: The query, written in Elasticsearch Query DSL.
+            query: The query, written in Elasticsearch Query DSL: what the API takes as ``query``, not the whole body.
             sort: Fields to sort by, for example ``["_score"]`` or ``["id"]``.
             items_per_page: How many IDs to get per request, from 1 to 1000.
             after: A ``next_page_after`` cursor to continue from. Paging starts on the first page when omitted.
@@ -321,6 +336,7 @@ class JobMultiSource:
         job_ids: Iterable[SupportsIndex | str],
         *,
         fields: Sequence[str] | None = None,
+        max_credits: int | None = None,
         timeout: float | None = None,
         max_retries: int | None = None,
     ) -> CollectManyResult[SupportsIndex | str, MultiSourceJobResponseModel]:
@@ -336,6 +352,10 @@ class JobMultiSource:
         Args:
             job_ids: Job IDs, as ``collect`` takes them.
             fields: Fields to return for each record. All fields are returned when omitted.
+            max_credits: The most credits the run may be charged, added up from the ``x-credits-charged`` header of
+                each collect. The run stops before a collect that would go over it, judged by the charge of the
+                last collect, and returns a ``CreditLimitError`` as ``stopped_by``. The first collect is always sent.
+                No limit when omitted.
             timeout: Seconds to wait at each step of each request, instead of the client's timeout.
             max_retries: Retries for each request, instead of the client's setting.
 
@@ -345,6 +365,7 @@ class JobMultiSource:
         Raises:
             TypeError: When the IDs are given as one string or as a mapping, such as a semantic search page's data,
                 instead of a collection.
+            ValueError: When ``max_credits`` is less than 1.
         """
         return collect_many(
             lambda record_id: self.collect(
@@ -355,6 +376,7 @@ class JobMultiSource:
             ),
             job_ids,
             _checked_job_id,
+            max_credits=max_credits,
         )
 
     def search_and_collect(
@@ -364,6 +386,7 @@ class JobMultiSource:
         sort: str,
         max_records: int,
         requests_per_second: float = DEFAULT_REQUESTS_PER_SECOND,
+        max_credits: int | None = None,
         fields: Sequence[str] | None = None,
         resume: SearchAndCollectResume | None = None,
         timeout: float | None = None,
@@ -382,11 +405,16 @@ class JobMultiSource:
         send it again. Each collected record is charged like ``collect``.
 
         Args:
-            query: The query, written in Elasticsearch Query DSL, without a sort.
+            query: The query, written in Elasticsearch Query DSL, without a sort: what the API takes as ``query``, not
+                the whole body.
             sort: The field to sort by, sent as given, such as ``"_score"`` for the best matches first or ``"id"``.
             max_records: How many records to collect.
             requests_per_second: The most requests to send per second, searches and collects together. Set it to
                 your plan's rate limit. Defaults to 5.
+            max_credits: The most credits the run may be charged, added up from the ``x-credits-charged`` header of
+                each collect. The run stops before a collect that would go over it, judged by the charge of the
+                last collect, and returns a ``CreditLimitError`` as ``stopped_by``. The first collect is always sent.
+                No limit when omitted.
             fields: Fields to return for each record. All fields are returned when omitted.
             resume: The ``resume`` of an earlier result, to carry on where that run stopped. Pass the same query and
                 sort.
@@ -398,11 +426,14 @@ class JobMultiSource:
             matched, the credits used, the error that stopped the run, if any, and where to resume.
 
         Raises:
-            ValueError: When the query has its own sort, ``sort`` is empty, ``max_records`` is less than 1,
+            ValueError: When the query has a top-level ``query`` key or its own sort, is longer than 15,000 bytes as
+                compact UTF-8 JSON, ``sort`` is empty, ``max_records`` or ``max_credits`` is less than 1,
                 ``requests_per_second`` is not greater than 0, or ``resume`` comes from another query or sort.
             RequestValidationError: When the API does not accept the query, the sort or ``fields`` before any
                 record was collected. Later, it stops the run instead.
         """
+        checked_sort(checked_query(query), sort)
+        searched_query(query)
         return search_and_collect(
             lambda cursor, page_size: self.search_es_dsl(
                 query,
@@ -423,6 +454,7 @@ class JobMultiSource:
             max_records=max_records,
             requests_per_second=requests_per_second,
             resume=resume,
+            max_credits=max_credits,
         )
 
     def bulk_collect_ids(
@@ -479,7 +511,7 @@ class JobMultiSource:
         for a broad query.
 
         Args:
-            query: The query, written in Elasticsearch Query DSL.
+            query: The query, written in Elasticsearch Query DSL: what the API takes as ``query``, not the whole body.
             limit: The most records to collect, up to 10,000. Every match is collected when omitted.
             webhook_url: A URL to get notified at when the data request is ready. It is optional.
             timeout: Seconds to wait at each step of this request, instead of the client's timeout.
@@ -501,6 +533,121 @@ class JobMultiSource:
                 {"es_dsl_query": es_dsl_body(query, None), "limit": limit, "webhook_url": webhook_url}
             ),
             options=RequestOptions(timeout=timeout, max_retries=max_retries),
+        )
+
+    def iter_bulk_collect_ids(
+        self,
+        job_ids: Iterable[SupportsIndex | str],
+        *,
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
+        max_wait: float = DEFAULT_MAX_WAIT,
+        on_progress: Callable[[WaitProgress], object] | None = None,
+        timeout: float | None = None,
+        max_retries: int | None = None,
+    ) -> Iterator[MultiSourceJobResponseModel]:
+        """Collect job records by ID with Bulk Collect, and go through them one by one.
+
+        It does in one call what ``bulk_collect_ids`` and ``client.data_requests`` do in steps: it starts the request,
+        waits for its files, downloads each file to a temporary file, deleted after, and gives the records in it. Each
+        ID is collected once, even when it is given more than once. More than 10,000 IDs are sent as several requests of
+        up to 10,000, one after another: the next starts only once the loop has gone through the records of the one
+        before, so leaving the loop early starts no more requests. Each request is charged when it starts, for the
+        records it matches. A request that matched no records is skipped, and when none matched, it raises
+        ``NoRecordsError``. Any other error after a request has started, such as a lost connection while downloading a
+        file, carries a note with the request's ID, so ``client.data_requests`` can still wait for it and download its
+        files.
+
+        Args:
+            job_ids: The jobs' numeric IDs: integers, including integer types such as NumPy's, or strings of digits.
+            poll_interval: Seconds between two checks of a request's files. Defaults to 10.
+            max_wait: Seconds to wait for a request's files before giving up. Defaults to 1800, half an hour.
+            on_progress: Called with a ``WaitProgress`` after each check that finds a request's files not ready yet,
+                such as ``print``. An error it raises ends the wait and is raised. The time it takes counts toward
+                ``max_wait``.
+            timeout: Seconds to wait at each step of each request, instead of the client's timeout.
+            max_retries: Retries for each request, instead of the client's setting.
+
+        Yields:
+            Each record, with the same fields as ``collect`` returns.
+
+        Raises:
+            ValueError: When an ID is not a positive whole number or a string of its digits, or ``poll_interval`` or
+                ``max_wait`` is not greater than 0, before any request.
+            TypeError: When the IDs are given as one string or as a mapping instead of a collection.
+            PaymentRequiredError: When the account does not have enough credits. With several requests, the records of
+                the requests before it have come first.
+            NoRecordsError: When none of the requests matched any records, a ``NotFoundError`` too.
+            NotFoundError: When one of a request's files is not found, after the records before it.
+            TimeoutError: When a request's files are not ready after ``max_wait`` seconds. Its message names the
+                request, which keeps running, so ``client.data_requests`` can still wait for it and download its files.
+        """
+        yield from bulk_records(
+            self._data_requests,
+            (
+                partial(self.bulk_collect_ids, batch, timeout=timeout, max_retries=max_retries)
+                for batch in bulk_id_batches(job_ids)
+            ),
+            poll_interval=poll_interval,
+            max_wait=max_wait,
+            on_progress=on_progress,
+            timeout=timeout,
+            max_retries=max_retries,
+        )
+
+    def iter_bulk_collect_es_dsl(
+        self,
+        query: Mapping[str, Any],
+        *,
+        limit: int | None = None,
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
+        max_wait: float = DEFAULT_MAX_WAIT,
+        on_progress: Callable[[WaitProgress], object] | None = None,
+        timeout: float | None = None,
+        max_retries: int | None = None,
+    ) -> Iterator[MultiSourceJobResponseModel]:
+        """Collect the jobs an Elasticsearch Query DSL query matches with Bulk Collect, one by one.
+
+        It does in one call what ``bulk_collect_es_dsl`` and ``client.data_requests`` do in steps: it starts the
+        request, waits for its files, downloads each file to a temporary file, deleted after, and gives the records in
+        it. The request is charged when it starts, for the records it matches. A request that matches more than 10,000
+        records fails, so use ``limit`` for a broad query. A query that matched no records raises ``NoRecordsError``.
+        Any other error after the request has started, such as a lost connection while downloading a file, carries a
+        note with the request's ID, so ``client.data_requests`` can still wait for it and download its files.
+
+        Args:
+            query: The query, written in Elasticsearch Query DSL: what the API takes as ``query``, not the whole body.
+            limit: The most records to collect, up to 10,000. Every match is collected when omitted.
+            poll_interval: Seconds between two checks of the request's files. Defaults to 10.
+            max_wait: Seconds to wait for the request's files before giving up. Defaults to 1800, half an hour.
+            on_progress: Called with a ``WaitProgress`` after each check that finds the request's files not ready yet,
+                such as ``print``. An error it raises ends the wait and is raised. The time it takes counts toward
+                ``max_wait``.
+            timeout: Seconds to wait at each step of each request, instead of the client's timeout.
+            max_retries: Retries for each request, instead of the client's setting.
+
+        Yields:
+            Each record, with the same fields as ``collect`` returns.
+
+        Raises:
+            ValueError: When the query has a top-level ``query`` key, or ``poll_interval`` or ``max_wait`` is not
+                greater than 0, before any request.
+            PaymentRequiredError: When the account does not have enough credits.
+            NoRecordsError: When the query matched no records, a ``NotFoundError`` too.
+            NotFoundError: When one of the request's files is not found, after the records before it.
+            RequestValidationError: When the query matched more than 10,000 records.
+            APIStatusError: With status 409, while an identical request, with the same query and ``limit``, is still
+                in progress.
+            TimeoutError: When the files are not ready after ``max_wait`` seconds. Its message names the request,
+                which keeps running, so ``client.data_requests`` can still wait for it and download its files.
+        """
+        yield from bulk_records(
+            self._data_requests,
+            [partial(self.bulk_collect_es_dsl, query, limit=limit, timeout=timeout, max_retries=max_retries)],
+            poll_interval=poll_interval,
+            max_wait=max_wait,
+            on_progress=on_progress,
+            timeout=timeout,
+            max_retries=max_retries,
         )
 
 

@@ -1,6 +1,6 @@
 [project]
 name = "coresignal"
-version = "0.1.0"
+version = "0.2.0"
 description = "Python SDK for the Coresignal API"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -39,7 +39,7 @@ pylint = "^4.0.0"
 pytest = "^9.0.0"
 pytest-cov = "^7.0.0"
 pytest-httpx = "^0.36.0"
-datamodel-code-generator = "^0.107.0"
+datamodel-code-generator = "^0.113.0"
 
 [build-system]
 requires = ["poetry-core>=2.2.0,<3.0.0"]  # 2.2 writes the licence as License-Expression (PEP 639)
@@ -67,7 +67,7 @@ strict_equality = true
 [tool.ruff]
 target-version = "py311"
 line-length = 120
-src = ["src", "tests", "tools", "conformance"]
+src = ["src", "tests", "tools", "conformance", "examples"]
 
 [tool.ruff.lint]
 select = [
@@ -144,11 +144,19 @@ ignore = [
 "conformance/*" = [
     "S101",  # assert
 ]
+# Recipes: standalone scripts users copy and run, which report to the terminal.
+"examples/*" = [
+    "INP001", # implicit-namespace-package: a script, not a package
+    "T201",   # print
+]
 # Generated types: descriptions come from the public API specification as written, and keys such as _score need
 # the functional TypedDict form.
 "src/coresignal/types/*_multi_source.py" = [
     "E501",  # line-too-long
     "UP013", # convert-typed-dict-functional-to-class
+]
+"src/coresignal/types/*_post.py" = [
+    "E501", # line-too-long
 ]
 
 [tool.ruff.lint.flake8-annotations]

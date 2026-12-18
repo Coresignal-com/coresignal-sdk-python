@@ -4,6 +4,79 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.2.0 - 2026-12-18
+
+### Added
+
+- `correlation_id` on `ApiResponse` and on every `APIStatusError`: the ID of the request, from the
+  `x-correlation-id` header, to include when you contact support about a call. It is `None` when the API did not
+  send the header. The debug line of each attempt names that attempt's correlation ID too.
+- `client.company_post` and `client.employee_post` for Posts: `collect`, `search_es_dsl`, `search_filter`, their
+  `iter_` iterators and `collect_many`, with types for the posts and their filters. The searches return post IDs as
+  strings, as the API sends them, and every function takes a post ID as a string or an integer. A Posts filter does
+  not take `None`. Every field of the filter types carries the API's description of that filter.
+- `iter_bulk_collect_ids` and `iter_bulk_collect_es_dsl` on every dataset do a Bulk Collect in one call: they start the
+  request, wait for its files, download each file to a temporary file and give the records one by one. Each ID is
+  collected once, and more than 10,000 IDs are sent as several requests of up to 10,000, one after another, each charged
+  when it starts. When nothing matched, they raise the new `NoRecordsError`, a `NotFoundError`; any other 404, such as
+  a file that is not found, stays a plain `NotFoundError`.
+- Each attempt at a request writes one line to the `coresignal` logger at the `DEBUG` level: the method, the path
+  without its query string, the status or the failure, how long it took, the attempt number and the wait before the
+  next attempt. The SDK adds no handler, a line never holds the API key or a body, and a line that cannot be written
+  never stops a request.
+- `is_deleted` in `MultiSourceCompanyFilters` and `MultiSourceEmployeeFilters`: 1 finds only deleted records, 0 only
+  records that are not deleted. `MultiSourceCompanyResponseModel` types the `processed_at` field.
+- `ExperienceItem` in the multi-source employee types has the `city`, `state`, `country`, `latitude`, `longitude`,
+  `company_shorthand_name`, `created_at` and `updated_at` fields, and `EducationItem` has
+  `institution_shorthand_name`, `created_at` and `updated_at`.
+- `APIStatusError.hint` says what to do next for a 401, 402, 403 or 429, such as checking the API key or getting more
+  credits, and `str(error)` prints it after the API's message. It is `None` for any other status.
+- `http_client` on `Coresignal` takes an `httpx.Client` that sends the requests, for example through a proxy. The
+  client still sends its own URL, API key, identifying headers and timeout, and never follows a redirect. The
+  defaults set on the `httpx.Client`, such as its headers, are sent too. `close` leaves that `httpx.Client` open.
+- `on_progress` on `wait_for_files`, `iter_bulk_collect_ids` and `iter_bulk_collect_es_dsl` is called with a
+  `WaitProgress` after each check that finds a request's files not ready yet: the request's ID, the checks so far and
+  the seconds waited. An error it raises ends the wait.
+- `search_and_collect` and `search_filter_and_collect` on `client.company_post` and `client.employee_post` keep the
+  post IDs as strings: they return a `PostSearchAndCollectResult`, whose `resume` is a
+  `PostSearchAndCollectResume`.
+- `max_credits` on `collect_many`, `search_and_collect` and `search_filter_and_collect` of every dataset: the run
+  adds up the `x-credits-charged` header of its collects and stops before a collect that would take them over the
+  limit, judged by the charge of the last collect. The first collect is always sent. The run returns the new
+  `CreditLimitError` as `stopped_by`, with the IDs it did not collect in `resume` or `not_collected`.
+- `CollectManyResult.stopped_by`: the error that stopped a `collect_many` run, or `None`.
+- Recipes in `examples/`: list building, CSV enrichment and bulk export, each a complete program that reads the API key
+  from `CORESIGNAL_API_KEY`. The README links them.
+
+### Changed
+
+- `str(error)` of an `APIStatusError` for a 401, 402, 403 or 429 ends with its hint, such as
+  `401 Invalid API key. Hint: Check that the API key passed to the client, or in CORESIGNAL_API_KEY, is valid.` A
+  full stop goes between the server's message and the hint when the message has none. `message` is unchanged.
+- `CompanyMultiSource`, `EmployeeMultiSource` and `JobMultiSource` take the client's `data_requests` group as a second
+  argument, which their `iter_bulk_collect` functions use. The client creates them, so code that uses `Coresignal` needs
+  no change.
+- Every function that takes an Elasticsearch DSL query raises `ValueError` before any request for a query with a
+  top-level `query` key. That is a whole request body, which the API does not accept: pass the query inside it, such
+  as `query["query"]`.
+- The search functions, their iterators and `search_and_collect` raise `ValueError` before any request for a query
+  longer than 15,000 bytes as compact UTF-8 JSON, the API's limit of 15,000 characters as the SDK counts it. When most
+  of the query is a `terms` list on `id`, the message points to `collect_many` and `bulk_collect_ids`.
+  `bulk_collect_es_dsl` does not check the length.
+- Before a retry, the client waits a random time between half and all of its backoff delay, which still starts at
+  0.5 seconds and doubles up to 60, so clients that fail together do not retry together. A wait the API asks for
+  with `Retry-After` stays exact.
+
+### Fixed
+
+- An ID written with digits other than 0 to 9, such as "٤٢", is refused before any request, as the TypeScript and Go
+  SDKs do. Job IDs and Bulk Collect IDs read such digits as a number before.
+- When a download to a path failed and its `.part` file could not be closed or removed, `download` raised that
+  `OSError` instead of the download's own error, such as a `TransportError` for a lost connection. It now raises the
+  download's error. A `.part` file that cannot be removed stays next to the path.
+- A `search_and_collect` or `search_filter_and_collect` resume whose `pending` lists the same ID twice collects it
+  once. For Posts, the same post ID written in two forms, such as with leading zeros or as an integer, counts as one.
+
 ## 0.1.0 - 2026-12-03
 
 ### Added

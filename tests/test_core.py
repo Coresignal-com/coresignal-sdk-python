@@ -1,5 +1,6 @@
 import collections
 import pickle
+import random
 import sys
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -11,6 +12,7 @@ from coresignal import (
     APIStatusError,
     AuthenticationError,
     CoresignalError,
+    NoRecordsError,
     NotFoundError,
     PaymentRequiredError,
     RateLimitError,
@@ -18,6 +20,7 @@ from coresignal import (
     ServerError,
     TransportError,
     __version__,
+    _core,
 )
 from coresignal._core import (
     ERRORS_BY_STATUS,
@@ -47,6 +50,7 @@ from coresignal._core import (
 )
 
 NOW = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
+DATA_REQUEST = "/cdapi/v2/data_requests/433869ec-0a98-4dcd-9b13-db4df58260f5"
 
 
 class TestSettings:
@@ -207,6 +211,10 @@ class TestRequestBuilding:
     def test_es_dsl_body_sends_only_the_query_without_a_sort(self) -> None:
         assert es_dsl_body({"match_all": {}}, None) == {"query": {"match_all": {}}}
 
+    def test_es_dsl_body_refuses_a_query_wrapped_in_a_query_key(self) -> None:
+        with pytest.raises(ValueError, match='query\\["query"\\]'):
+            es_dsl_body({"query": {"match_all": {}}}, None)
+
     @pytest.mark.parametrize(("sort", "expected"), [("id", ["id"]), (("_score", "id"), ["_score", "id"]), ([], [])])
     def test_es_dsl_body_sends_the_sort_as_a_list(
         self, sort: str | tuple[str, ...] | list[str], expected: list[str]
@@ -270,6 +278,7 @@ class TestResponseParsing:
                 "x-total-pages": "1",
                 "x-next-page-after": "cursor-1",
                 "x-snapshot-token": "snapshot-1",
+                "X-Correlation-Id": "correlation-1",
             },
         )
 
@@ -284,6 +293,7 @@ class TestResponseParsing:
         assert result.total_pages == 1
         assert result.next_page_after == "cursor-1"
         assert result.snapshot_token == "snapshot-1"  # noqa: S105
+        assert result.correlation_id == "correlation-1"
         assert result.headers["x-credits-remaining"] == "990"
 
     @pytest.mark.parametrize(
@@ -311,6 +321,7 @@ class TestResponseParsing:
         assert result.total_pages is None
         assert result.next_page_after is None
         assert result.snapshot_token is None
+        assert result.correlation_id is None
 
 
 class TestServerMessage:
@@ -383,6 +394,37 @@ class TestRetryDecisions:
     def test_backoff_never_exceeds_a_minute(self, attempts: int) -> None:
         assert backoff_delay(attempts) == 60.0
 
+    @pytest.mark.parametrize(("attempts", "low", "high"), [(1, 0.25, 0.5), (2, 0.5, 1.0), (12, 30.0, 60.0)])
+    def test_backoff_picks_between_half_and_all_of_the_delay(
+        self, monkeypatch: pytest.MonkeyPatch, attempts: int, low: float, high: float
+    ) -> None:
+        ranges: list[tuple[float, float]] = []
+
+        def lowest(first: float, last: float) -> float:
+            ranges.append((first, last))
+            return first
+
+        monkeypatch.setattr(_core.JITTER, "uniform", lowest)
+
+        assert backoff_delay(attempts) == low
+        assert ranges == [(low, high)]
+
+    def test_backoff_waits_are_random_within_the_range(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.undo()
+
+        waits = {backoff_delay(2) for _ in range(200)}
+
+        assert all(0.5 <= wait <= 1.0 for wait in waits)
+        assert len(waits) > 1
+
+    def test_backoff_draws_from_the_operating_system_so_forked_workers_wait_differently(self) -> None:
+        assert isinstance(_core.JITTER, random.SystemRandom)
+
+    def test_retry_after_is_waited_exactly(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(_core.JITTER, "uniform", lambda first, _last: first)
+
+        assert retry_delay(httpx.Response(429, headers={"Retry-After": "2"}), attempts=1, now=NOW) == 2.0
+
     @pytest.mark.parametrize("status_code", [429, 503])
     def test_retry_delay_backs_off_on_retryable_statuses(self, status_code: int) -> None:
         assert retry_delay(httpx.Response(status_code), attempts=2, now=NOW) == 1.0
@@ -449,16 +491,25 @@ class TestBuildError:
         response = httpx.Response(
             402,
             json={"detail": "Insufficient credits"},
-            headers={"X-Credits-Remaining": "0"},
+            headers={"X-Credits-Remaining": "0", "X-Correlation-Id": "correlation-1"},
         )
 
         error = build_error(response, attempts=3, now=NOW)
 
         assert error.message == "Insufficient credits"
-        assert str(error) == "402 Insufficient credits"
+        assert str(error) == (
+            "402 Insufficient credits. Hint: Discuss your credit needs with your account manager or explore available "
+            "plans in the self-service platform."
+        )
         assert error.body == {"detail": "Insufficient credits"}
         assert error.headers["x-credits-remaining"] == "0"
         assert error.attempts == 3
+        assert error.correlation_id == "correlation-1"
+
+    def test_an_error_without_a_correlation_id_header_has_none(self) -> None:
+        error = build_error(httpx.Response(401, json={"message": "Unauthorized"}), attempts=1, now=NOW)
+
+        assert error.correlation_id is None
 
     def test_build_error_reports_how_long_a_rate_limit_asks_to_wait(self) -> None:
         response = httpx.Response(429, json={"message": "API rate limit exceeded"}, headers={"Retry-After": "120"})
@@ -484,6 +535,53 @@ class TestBuildError:
     def test_error_without_retry_after_reports_none(self) -> None:
         assert build_error(httpx.Response(404), attempts=1, now=NOW).retry_after is None
 
+    @pytest.mark.parametrize(
+        ("retry_after", "wait"),
+        [("1.5", "Wait 2 seconds and retry."), ("0.2", "Wait 1 second and retry."), ("0", "Wait and retry later.")],
+    )
+    def test_a_rate_limit_hint_rounds_the_wait_up_to_whole_seconds(self, retry_after: str, wait: str) -> None:
+        error = build_error(httpx.Response(429, headers={"Retry-After": retry_after}), attempts=1, now=NOW)
+
+        assert error.hint == f"The API limits requests per second per API key. {wait}"
+
+    @pytest.mark.parametrize("path", ["/cdapi/v2/data_requests/company_multi_source/es_dsl", f"{DATA_REQUEST}/files"])
+    def test_a_bulk_collect_payment_required_hints_to_collect_fewer_records(self, path: str) -> None:
+        request = httpx.Request("GET", f"https://api.example.com{path}")
+
+        error = build_error(httpx.Response(402, request=request), attempts=1, now=NOW)
+
+        assert error.hint == (
+            "Collect fewer records, with limit or fewer IDs, or discuss your credit needs with your account manager or "
+            "explore available plans in the self-service platform."
+        )
+
+    def test_an_agentic_search_payment_required_hints_to_add_credits(self) -> None:
+        request = httpx.Request("POST", "https://api.example.com/asapi/v1/fast")
+
+        error = build_error(httpx.Response(402, request=request), attempts=1, now=NOW)
+
+        assert error.hint == "Add more credits to continue."
+
+    @pytest.mark.parametrize(
+        ("message", "printed"),
+        [
+            ("Invalid API key", "401 Invalid API key. Hint: "),
+            ("No valid API Key was provided.", "401 No valid API Key was provided. Hint: "),
+            ("Check the key!", "401 Check the key! Hint: "),
+        ],
+    )
+    def test_the_hint_is_printed_after_the_server_message(self, message: str, printed: str) -> None:
+        error = build_error(httpx.Response(401, json={"detail": message}), attempts=1, now=NOW)
+
+        assert error.message == message
+        assert str(error) == f"{printed}{error.hint}"
+
+    def test_an_error_without_a_hint_prints_the_status_and_message(self) -> None:
+        error = build_error(httpx.Response(404, json={"detail": "Company not found"}), attempts=1, now=NOW)
+
+        assert error.hint is None
+        assert str(error) == "404 Company not found"
+
 
 class TestPickling:
     @pytest.mark.parametrize(
@@ -492,6 +590,9 @@ class TestPickling:
             CoresignalError("No API key"),
             NotFoundError(
                 "Company not found", status_code=404, body={"detail": "Company not found"}, headers={}, attempts=1
+            ),
+            NoRecordsError(
+                "No records found", status_code=404, body={"detail": "No records found"}, headers={}, attempts=1
             ),
             build_error(httpx.Response(429, headers={"Retry-After": "2"}), attempts=3, now=NOW),
             build_error(httpx.Response(503, json={"Error": "Service is unavailable"}), attempts=3, now=NOW),

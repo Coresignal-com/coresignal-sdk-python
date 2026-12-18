@@ -629,6 +629,10 @@ class MultiSourceCompanyFilters(TypedDict, total=False):
     """
     External source identifier. Matched as text, so a value contained in a longer id also matches.
     """
+    is_deleted: int | None
+    """
+    1 returns only deleted companies, 0 only companies that are not deleted. Leave it out to get both.
+    """
     exclude_name: str | list[str] | None
     """
     Company name. Searches the name, its aliases and the legal name.
@@ -949,6 +953,7 @@ class MultiSourceCompanyResponseModel(TypedDict, total=False):
     expired_domain: bool | None
     is_deleted: int | None
     quality: int | None
+    processed_at: str | None
     facebook_url: list[str] | None
     twitter_url: list[str] | None
     crunchbase_url: str | None

@@ -8,6 +8,7 @@ from pytest_httpx import HTTPXMock
 from coresignal import (
     CompanyMultiSource,
     Coresignal,
+    CreditLimitError,
     NotFoundError,
     PaymentRequiredError,
     RequestValidationError,
@@ -682,7 +683,7 @@ class TestSearchAndCollect:
     def test_search_and_collect_refuses_a_query_with_its_own_sort_without_a_request(self) -> None:
         with pytest.raises(ValueError, match="own sort"):
             self.client.company_multi_source.search_and_collect(
-                {"query": {"match_all": {}}, "sort": ["id"]}, sort="id", max_records=10
+                {"match_all": {}, "sort": ["id"]}, sort="id", max_records=10
             )
 
         assert not self.httpx_mock.get_requests()
@@ -706,6 +707,20 @@ class TestSearchAndCollect:
         assert result.records == {12345: {"id": 12345}, 12346: {"id": 12346}}
         assert result.total_results == 2
         assert result.resume is None
+
+    def test_search_filter_and_collect_stops_before_a_collect_that_would_go_over_max_credits(self) -> None:
+        self.httpx_mock.add_response(
+            method="POST", url=f"{API}/search/filter?items_per_page=2&sort=id", json=[12345, 12346]
+        )
+        self.httpx_mock.add_response(url=f"{API}/collect/12345", json={"id": 12345}, headers={"x-credits-charged": "2"})
+
+        result = self.client.company_multi_source.search_filter_and_collect(
+            sort="id", max_records=2, max_credits=3, requests_per_second=1000, hq_country_iso2="US"
+        )
+
+        assert isinstance(result.stopped_by, CreditLimitError)
+        assert result.resume is not None
+        assert result.resume.pending == (12346,)
 
     def test_search_filter_and_collect_refuses_a_resume_from_other_filters_without_a_request(self) -> None:
         self.httpx_mock.add_response(

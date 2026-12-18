@@ -5,7 +5,7 @@ import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
-from coresignal import Coresignal, JobMultiSource, NotFoundError, PaymentRequiredError
+from coresignal import Coresignal, CreditLimitError, JobMultiSource, NotFoundError, PaymentRequiredError
 
 BASE_URL = "https://api.example.com"
 API = f"{BASE_URL}/cdapi/v2/job_multi_source"
@@ -73,7 +73,8 @@ class TestCollect:
         assert sent(httpx_mock).url.raw_path == b"/cdapi/v2/job_multi_source/collect/424242"
 
     @pytest.mark.parametrize(
-        "job_id", [0, -1, True, False, 4.2, "", "0", "-5", "4.2", "backend-engineer", "../enrich", "²"]
+        "job_id",
+        [0, -1, True, False, 4.2, "", "0", "-5", "4.2", "backend-engineer", "../enrich", "²", "٤٢", "\uff17\uff15"],
     )
     def test_collect_rejects_anything_but_a_positive_whole_number_without_a_request(
         self, httpx_mock: HTTPXMock, job_id: object
@@ -320,6 +321,17 @@ class TestCollectMany:
         assert isinstance(result.errors[424243], PaymentRequiredError)
         assert result.not_collected == [424244]
 
+    def test_collect_many_stops_before_a_collect_that_would_go_over_max_credits(self) -> None:
+        self.httpx_mock.add_response(
+            url=f"{API}/collect/424242", json={"id": 424242}, headers={"x-credits-charged": "1"}
+        )
+
+        result = self.client.job_multi_source.collect_many([424242, 424243], max_credits=1)
+
+        assert len(self.httpx_mock.get_requests()) == 1
+        assert result.not_collected == [424243]
+        assert isinstance(result.stopped_by, CreditLimitError)
+
     def test_collect_many_reports_an_id_collect_does_not_accept(self) -> None:
         self.httpx_mock.add_response(url=f"{API}/collect/424242", json={"id": 424242})
 
@@ -331,6 +343,20 @@ class TestCollectMany:
 
 
 class TestSearchAndCollect:
+    def test_search_and_collect_stops_before_a_collect_that_would_go_over_max_credits(
+        self, client: Coresignal, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(method="POST", url=f"{API}/search/es_dsl?items_per_page=2", json=[424242, 424243])
+        httpx_mock.add_response(url=f"{API}/collect/424242", json={"id": 424242}, headers={"x-credits-charged": "1"})
+
+        result = client.job_multi_source.search_and_collect(
+            {"match_all": {}}, sort="id", max_records=2, max_credits=1, requests_per_second=1000
+        )
+
+        assert isinstance(result.stopped_by, CreditLimitError)
+        assert result.resume is not None
+        assert result.resume.pending == (424243,)
+
     def test_search_and_collect_searches_with_the_sort_and_collects_the_matches_in_order(
         self, client: Coresignal, httpx_mock: HTTPXMock
     ) -> None:

@@ -23,6 +23,8 @@ class ApiResponse(Generic[DataT]):  # pylint: disable=too-many-instance-attribut
         total_pages: How many pages of results the query has in total.
         next_page_after: The cursor to pass to get the next page of results, or ``None`` on the last page.
         snapshot_token: The token that keeps paging on the same snapshot of results.
+        correlation_id: The ID of this request, from the ``x-correlation-id`` header. Include it when you contact
+            support about this call.
     """
 
     data: DataT
@@ -35,3 +37,4 @@ class ApiResponse(Generic[DataT]):  # pylint: disable=too-many-instance-attribut
     total_pages: int | None
     next_page_after: str | None
     snapshot_token: str | None
+    correlation_id: str | None = None

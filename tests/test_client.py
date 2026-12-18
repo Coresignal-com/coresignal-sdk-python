@@ -1,3 +1,4 @@
+import io
 import json
 import sys
 import time
@@ -250,7 +251,10 @@ class TestErrors:
         assert raised.value.message == "Insufficient credits"
         assert raised.value.body == {"detail": "Insufficient credits"}
         assert raised.value.headers["x-credits-remaining"] == "0"
-        assert str(raised.value) == "402 Insufficient credits"
+        assert str(raised.value) == (
+            "402 Insufficient credits. Hint: Discuss your credit needs with your account manager or explore available "
+            "plans in the self-service platform."
+        )
 
 
 class TestTransportFailures:
@@ -435,3 +439,109 @@ class TestClose:
 
         with pytest.raises(RuntimeError):
             send(client)
+
+
+class TestHttpClient:
+    requests: list[httpx.Request]
+
+    @pytest.fixture(autouse=True)
+    def setup(self) -> None:
+        self.requests = []
+
+    def http_client(self, response: httpx.Response, **settings: Any) -> httpx.Client:
+        def answer(request: httpx.Request) -> httpx.Response:
+            self.requests.append(request)
+            return response
+
+        return httpx.Client(transport=httpx.MockTransport(answer), **settings)
+
+    def test_requests_go_through_the_given_client_with_the_sdks_url_headers_and_timeout(self) -> None:
+        with (
+            self.http_client(
+                httpx.Response(200, json={"id": 1}),
+                base_url="https://other.example.com",
+                headers={"apikey": "other-key", "x-trace": "abc"},
+                timeout=1.0,
+            ) as http_client,
+            Coresignal(api_key="test-key", base_url=BASE_URL, http_client=http_client) as client,
+        ):
+            send(client)
+
+        assert len(self.requests) == 1
+        request = self.requests[0]
+        assert str(request.url) == URL
+        assert request.headers["apikey"] == "test-key"
+        assert request.headers["x-request-source"] == "sdk_python"
+        assert request.headers["user-agent"].startswith("coresignal-sdk-python/")
+        assert request.headers["x-trace"] == "abc"
+        assert request.extensions["timeout"] == httpx.Timeout(60.0, connect=10.0).as_dict()
+
+    def test_the_query_parameters_of_the_given_client_are_added_and_the_sdks_win_on_a_clash(self) -> None:
+        with (
+            self.http_client(
+                httpx.Response(200, json={"id": 1}), params={"trace": "abc", "items_per_page": "99"}
+            ) as http_client,
+            Coresignal(api_key="test-key", base_url=BASE_URL, http_client=http_client) as client,
+        ):
+            send(client, params={"items_per_page": 5, "after": "c1", "fields": ["a", "b"]})
+
+        assert sorted(self.requests[0].url.params.multi_items()) == [
+            ("after", "c1"),
+            ("fields", "a"),
+            ("fields", "b"),
+            ("items_per_page", "5"),
+            ("trace", "abc"),
+        ]
+
+    def test_a_download_goes_through_the_given_client(self) -> None:
+        destination = io.BytesIO()
+        with (
+            self.http_client(httpx.Response(200, content=b"file bytes")) as http_client,
+            Coresignal(api_key="test-key", base_url=BASE_URL, http_client=http_client) as client,
+        ):
+            client.data_requests.download(
+                "433869ec-0a98-4dcd-9b13-db4df58260f5", "json/part-1234-example.json.gz", destination
+            )
+
+        assert destination.getvalue() == b"file bytes"
+        assert len(self.requests) == 1
+        assert self.requests[0].url.path.endswith("/files/json/part-1234-example.json.gz")
+        assert self.requests[0].headers["apikey"] == "test-key"
+
+    def test_a_timeout_for_one_request_still_applies(self) -> None:
+        with (
+            self.http_client(httpx.Response(200, json={"id": 1}), timeout=1.0) as http_client,
+            Coresignal(api_key="test-key", base_url=BASE_URL, http_client=http_client) as client,
+        ):
+            send(client, timeout=5.0)
+
+        assert self.requests[0].extensions["timeout"] == httpx.Timeout(5.0).as_dict()
+
+    def test_a_redirect_is_not_followed_even_when_the_given_client_follows_them(self) -> None:
+        with (
+            self.http_client(
+                httpx.Response(302, headers={"location": "https://elsewhere.example.com/"}), follow_redirects=True
+            ) as http_client,
+            Coresignal(api_key="test-key", base_url=BASE_URL, http_client=http_client) as client,
+            pytest.raises(APIStatusError) as raised,
+        ):
+            send(client)
+
+        assert raised.value.status_code == 302
+        assert len(self.requests) == 1
+
+    def test_closing_the_sdk_client_leaves_the_given_client_open(self) -> None:
+        with self.http_client(httpx.Response(200, json={"id": 1})) as http_client:
+            Coresignal(api_key="test-key", base_url=BASE_URL, http_client=http_client).close()
+
+            assert not http_client.is_closed
+
+    def test_a_closed_sdk_client_sends_nothing_through_the_given_client(self) -> None:
+        with self.http_client(httpx.Response(200, json={"id": 1})) as http_client:
+            client = Coresignal(api_key="test-key", base_url=BASE_URL, http_client=http_client)
+            client.close()
+
+            with pytest.raises(RuntimeError):
+                send(client)
+
+        assert not self.requests

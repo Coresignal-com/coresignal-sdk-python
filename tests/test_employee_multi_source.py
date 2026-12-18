@@ -5,7 +5,14 @@ import httpx
 import pytest
 from pytest_httpx import HTTPXMock
 
-from coresignal import Coresignal, EmployeeMultiSource, NotFoundError, PaymentRequiredError, RequestValidationError
+from coresignal import (
+    Coresignal,
+    CreditLimitError,
+    EmployeeMultiSource,
+    NotFoundError,
+    PaymentRequiredError,
+    RequestValidationError,
+)
 from coresignal.types.employee_multi_source import MultiSourceEmployeeFilters
 
 BASE_URL = "https://api.example.com"
@@ -497,8 +504,45 @@ class TestCollectMany:
         assert isinstance(result.errors[67891], PaymentRequiredError)
         assert result.not_collected == [67892]
 
+    def test_collect_many_stops_before_a_collect_that_would_go_over_max_credits(self) -> None:
+        self.httpx_mock.add_response(url=f"{API}/collect/67890", json={"id": 67890}, headers={"x-credits-charged": "2"})
+
+        result = self.client.employee_multi_source.collect_many([67890, 67891], max_credits=3)
+
+        assert len(self.httpx_mock.get_requests()) == 1
+        assert result.not_collected == [67891]
+        assert isinstance(result.stopped_by, CreditLimitError)
+
 
 class TestSearchAndCollect:
+    def test_search_and_collect_stops_before_a_collect_that_would_go_over_max_credits(
+        self, client: Coresignal, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(method="POST", url=f"{API}/search/es_dsl?items_per_page=2", json=[67890, 67891])
+        httpx_mock.add_response(url=f"{API}/collect/67890", json={"id": 67890}, headers={"x-credits-charged": "2"})
+
+        result = client.employee_multi_source.search_and_collect(
+            {"match_all": {}}, sort="id", max_records=2, max_credits=3, requests_per_second=1000
+        )
+
+        assert isinstance(result.stopped_by, CreditLimitError)
+        assert result.resume is not None
+        assert result.resume.pending == (67891,)
+
+    def test_search_filter_and_collect_stops_before_a_collect_that_would_go_over_max_credits(
+        self, client: Coresignal, httpx_mock: HTTPXMock
+    ) -> None:
+        httpx_mock.add_response(method="POST", url=f"{API}/search/filter?items_per_page=2&sort=id", json=[67890, 67891])
+        httpx_mock.add_response(url=f"{API}/collect/67890", json={"id": 67890}, headers={"x-credits-charged": "2"})
+
+        result = client.employee_multi_source.search_filter_and_collect(
+            sort="id", max_records=2, max_credits=3, requests_per_second=1000, location_country="Lithuania"
+        )
+
+        assert isinstance(result.stopped_by, CreditLimitError)
+        assert result.resume is not None
+        assert result.resume.pending == (67891,)
+
     def test_search_and_collect_searches_with_the_sort_and_collects_the_matches_in_order(
         self, client: Coresignal, httpx_mock: HTTPXMock
     ) -> None:
